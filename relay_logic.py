@@ -120,6 +120,15 @@ def is_contact_user(user):
     return bool(getattr(user, "contact", False) or getattr(user, "mutual_contact", False))
 
 
+async def _delete_later(client, msg_ids, delay):
+    """延迟删除群消息(/dm 命令 1 秒、提示 10 秒,2026-11-29)。"""
+    await asyncio.sleep(delay)
+    try:
+        await client.delete_messages(C.GROUP_ID, msg_ids)
+    except Exception as e:
+        C.log(f"自动删除失败 ids={msg_ids}: {e!r}")
+
+
 async def maybe_archive(user):
     if is_contact_user(user):
         return
@@ -403,9 +412,10 @@ async def handle_dm_command(msg, text, from_topic_id):
     async def note(t, tid=None):
         target = tid or from_topic_id
         if target and int(target) != 1:
-            await C.bot_client.send_message(C.GROUP_ID, t, reply_to=target)
+            sent_note = await C.bot_client.send_message(C.GROUP_ID, t, reply_to=target)
         else:
-            await C.bot_client.send_message(C.GROUP_ID, t)
+            sent_note = await C.bot_client.send_message(C.GROUP_ID, t)
+        asyncio.create_task(_delete_later(C.bot_client, [sent_note.id], 10))
 
     rest = text[3:].strip()
     if not rest:
@@ -690,6 +700,7 @@ async def on_bot_incoming(event):
         topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload 命令)
     text0 = (msg.text or "").strip()
     if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
+        asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
         await handle_dm_command(msg, text0, int(topic_id))
         return
     if text0.lower() == "/reload":
