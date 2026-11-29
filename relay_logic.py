@@ -116,8 +116,12 @@ async def unblock_user(user_id):
         C.log(f"Telegram 解除拉黑失败 user={user_id}: {e!r}")
 
 
+def is_contact_user(user):
+    return bool(getattr(user, "contact", False) or getattr(user, "mutual_contact", False))
+
+
 async def maybe_archive(user):
-    if getattr(user, "contact", False) or getattr(user, "mutual_contact", False):
+    if is_contact_user(user):
         return
     try:
         peer = await C.user_client.get_input_entity(user)
@@ -423,14 +427,14 @@ async def handle_dm_command(msg, text, from_topic_id):
     if str(entity.id) in C.blocked:
         await note(f"⚠️ {display_name(entity)} 在拉黑名单里,先 /unblock {entity.id} 再发")
         return
-    if getattr(entity, "contact", False) or getattr(entity, "mutual_contact", False):
-        await note(f"⚠️ {display_name(entity)} 是你的联系人,联系人的回复不会转发进话题,要聊请直接去私聊")
-        return
+    is_new_topic = str(entity.id) not in C.topics
     try:
         topic_id = await ensure_topic(entity)
     except Exception as e:
         await note(f"⚠️ 建话题失败:{e}")
         return
+    if is_new_topic and is_contact_user(entity):
+        await backfill_history(entity, topic_id)
     if not body:
         await note(f"✅ 已建好 {display_name(entity)} 的话题,去里面打字就能聊了")
         return
@@ -450,6 +454,42 @@ async def handle_dm_command(msg, text, from_topic_id):
     C.log(f"主动私聊 user={entity.id} topic={topic_id} msg={getattr(sent, 'id', '?')}")
     await note(f"✅ 已发给 {display_name(entity)},去他的话题里继续聊")
 
+
+
+async def backfill_history(entity, topic_id, limit=50, exclude_id=None):
+    """联系人首次建话题时补历史:最近 limit 条私聊按时间顺序补进话题(双向,2026-11-29)。"""
+    forwarded = set(C.fwd_map.values())
+    msgs = []
+    async for m in C.user_client.iter_messages(entity, limit=limit):
+        if getattr(m, "action", None) is not None:
+            continue
+        if exclude_id is not None and m.id == exclude_id:
+            continue
+        if not m.out and m.id in forwarded:
+            continue
+        msgs.append(m)
+    count = 0
+    for m in reversed(msgs):
+        try:
+            if m.out:
+                text = (m.text or "").strip()
+                if not text:
+                    text = "[媒体消息]"
+                copy_msg = await C.bot_client.send_message(
+                    C.GROUP_ID, f"📤 我:{text}", reply_to=topic_id
+                )
+                C.sent_map[str(m.id)] = copy_msg.id
+                _cap(C.sent_map)
+            else:
+                await post_inbound(entity, m, topic_id)
+            count += 1
+            await asyncio.sleep(0.3)
+        except Exception as e:
+            C.log(f"补历史失败 user={entity.id} msg={m.id}: {e!r}")
+    if count:
+        C.save_json(C.STATE_PATH, C.state)
+    C.log(f"联系人补历史 user={entity.id} topic={topic_id} 补发 {count} 条")
+    return count
 
 
 async def backfill_user(user_id, note_topic_id):
@@ -577,12 +617,11 @@ async def on_user_incoming(event):
         return
     if sender.id in C.IGNORE_IDS:
         return
-    if getattr(sender, "contact", False) or getattr(sender, "mutual_contact", False):
-        return
+    is_contact = is_contact_user(sender)
     if str(sender.id) in C.blocked:
         C.log(f"已拉黑,丢弃私聊 user={sender.id}")
         return
-    if str(sender.id) not in C.topics and C.is_spam(message_text(event.message)):
+    if not is_contact and str(sender.id) not in C.topics and C.is_spam(message_text(event.message)):
         try:
             topic_id = await ensure_spam_topic()
             await _forward_spam(sender, event.message.id, topic_id)
@@ -602,8 +641,11 @@ async def on_user_incoming(event):
             C.log(f"垃圾转发失败 user={sender.id}: {e!r}")
         return
     try:
+        is_new_topic = str(sender.id) not in C.topics
         topic_id = await ensure_topic(sender)
         await maybe_rename_topic(sender, topic_id)
+        if is_new_topic and is_contact:
+            await backfill_history(sender, topic_id, exclude_id=event.message.id)
         await post_inbound(sender, event.message, topic_id)
     except Exception as e:
         C.log(f"发话题失败 user={getattr(sender, 'id', '?')}: {e!r}")
