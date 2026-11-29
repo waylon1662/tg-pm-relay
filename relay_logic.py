@@ -401,7 +401,11 @@ async def send_outbound(msg, user_id, topic_id):
 async def handle_dm_command(msg, text, from_topic_id):
     """/dm @用户名 [消息]:主动私聊陌生人(2026-11-29)。建话题+以本号发首条,回复自动进话题。"""
     async def note(t, tid=None):
-        await C.bot_client.send_message(C.GROUP_ID, t, reply_to=tid or from_topic_id)
+        target = tid or from_topic_id
+        if target and int(target) != 1:
+            await C.bot_client.send_message(C.GROUP_ID, t, reply_to=target)
+        else:
+            await C.bot_client.send_message(C.GROUP_ID, t)
 
     rest = text[3:].strip()
     if not rest:
@@ -677,13 +681,13 @@ async def on_bot_incoming(event):
     if sender is None or sender.id != C.ME_ID:
         return
     rt = msg.reply_to
-    if rt is None:
-        return
-    topic_id = getattr(rt, "reply_to_top_id", None) or (
-        msg.reply_to_msg_id if getattr(rt, "forum_topic", False) else None
-    )
+    topic_id = None
+    if rt is not None:
+        topic_id = getattr(rt, "reply_to_top_id", None) or (
+            msg.reply_to_msg_id if getattr(rt, "forum_topic", False) else None
+        )
     if not topic_id:
-        return
+        topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload 命令)
     text0 = (msg.text or "").strip()
     if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
         await handle_dm_command(msg, text0, int(topic_id))
@@ -693,7 +697,7 @@ async def on_bot_incoming(event):
         await C.bot_client.send_message(
             C.GROUP_ID,
             "✅ 逻辑已热重载" if ok else f"⚠️ 热重载失败,仍用旧逻辑:{info}",
-            reply_to=int(topic_id),
+            reply_to=int(topic_id) if int(topic_id) != 1 else None,
         )
         return
     user_id = None
