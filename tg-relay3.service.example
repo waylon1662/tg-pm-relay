@@ -1,0 +1,12 @@
+[Unit]
+Description=tg-pm-relay (Telegram 私聊自动转发)
+After=network-online.target
+
+[Service]
+WorkingDirectory=/path/to/tg-pm-relay
+ExecStart=/path/to/tg-pm-relay/venv/bin/python relay3.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
