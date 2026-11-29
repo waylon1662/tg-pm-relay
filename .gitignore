@@ -1,0 +1,9 @@
+*.session
+*.session-journal
+bot-token.txt
+relay.json
+tg-api.json
+state*.json
+*.log
+__pycache__/
+venv/
