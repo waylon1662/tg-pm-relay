@@ -506,49 +506,6 @@ async def backfill_history(entity, topic_id, limit=50, exclude_id=None):
     return count
 
 
-async def backfill_user(user_id, note_topic_id):
-    """解封后补查:把这个人之前被误判进垃圾话题/漏掉的私聊补进他的话题(2026-11-29)。"""
-    try:
-        entity = await C.user_client.get_entity(user_id)
-    except Exception as e:
-        await C.bot_client.send_message(
-            C.GROUP_ID, f"⚠️ 补查失败,找不到这个人:{e}", reply_to=note_topic_id
-        )
-        return
-    if entity is None:
-        return
-    try:
-        topic_id = await ensure_topic(entity)
-    except Exception as e:
-        await C.bot_client.send_message(
-            C.GROUP_ID, f"⚠️ 补查建话题失败:{e}", reply_to=note_topic_id
-        )
-        return
-    forwarded = set(C.fwd_map.values())
-    msgs = []
-    async for m in C.user_client.iter_messages(entity, limit=50):
-        if m.out or getattr(m, "action", None) is not None:
-            continue
-        if m.id in forwarded:
-            continue
-        msgs.append(m)
-    count = 0
-    for m in reversed(msgs):
-        try:
-            await post_inbound(entity, m, topic_id)
-            count += 1
-        except Exception as e:
-            C.log(f"补查补发失败 user={user_id} msg={m.id}: {e!r}")
-    C.log(f"解封补查 user={user_id} 补发 {count} 条")
-    await C.bot_client.send_message(
-        C.GROUP_ID,
-        f"🔍 已补查 {display_name(entity)} 的私聊,补发 {count} 条到他的话题"
-        if count
-        else f"🔍 已补查 {display_name(entity)} 的私聊,没有漏发的",
-        reply_to=note_topic_id,
-    )
-
-
 async def execute_command(cmd, arg, user_id, topic_id):
     async def note(text):
         await C.bot_client.send_message(C.GROUP_ID, text, reply_to=topic_id)
@@ -574,7 +531,6 @@ async def execute_command(cmd, arg, user_id, topic_id):
                 "对方已移出 Telegram 黑名单,私聊会重新转发进来"
             )
             C.log(f"解除拉黑 user={arg}")
-            await backfill_user(int(arg), topic_id)
         else:
             await note(f"ℹ️ ID {arg} 不在拉黑名单里")
         return
@@ -609,7 +565,6 @@ async def execute_command(cmd, arg, user_id, topic_id):
                 "对方已移出 Telegram 黑名单,私聊会重新转发进来"
             )
             C.log(f"解除拉黑 user={user_id}")
-            await backfill_user(user_id, topic_id)
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
 
