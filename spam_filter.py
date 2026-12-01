@@ -145,6 +145,38 @@ def _dual_match(norm):
     return any(kw.lower() in norm for kw in DUAL_KW2)
 
 
+AD_THRESHOLD = 3
+
+
+def ad_score(text):
+    """返回 (分数, 原因列表),供隔离复查话题展示;判定口径与 is_spam 一致。"""
+    if not text or not text.strip():
+        return 0, []
+    norm = normalize(text)
+    score = _tier_score(norm)
+    reasons = []
+    if score:
+        reasons.append(f"关键词打分 {score}")
+    if re.search(r"\beth\b", text.lower()):
+        score += 2
+        reasons.append("eth")
+    if re.search(r"\btg\b", text.lower()):
+        score += 1
+        reasons.append("tg")
+    if len(re.findall(r"t\.me/\+\w+", norm)) >= 2:
+        score = max(score, AD_THRESHOLD)
+        reasons.append("多个 t.me/+ 邀请链接")
+    if _dual_match(norm):
+        score = max(score, AD_THRESHOLD)
+        reasons.append("双关键词")
+    for p in SINGLE_PATTERNS:
+        if re.search(p, norm, re.IGNORECASE):
+            score = max(score, AD_THRESHOLD)
+            reasons.append("单关键词")
+            break
+    return score, reasons
+
+
 def is_spam(text):
     """三级计分 >=3,或双关键词同时命中,或单关键词命中,任一成立即判垃圾。"""
     if not text or not text.strip():
