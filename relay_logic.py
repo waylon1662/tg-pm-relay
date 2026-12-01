@@ -203,6 +203,12 @@ async def ensure_topic(user):
             C.log(f"话题已失效 user={user.id} topic={topic_id},删掉映射重建话题")
             del C.topics[key]
             C.save_json(C.STATE_PATH, C.state)
+        try:
+            fresh = await C.user_client.get_entity(user.id)
+            if fresh is not None:
+                user = fresh
+        except Exception as e:
+            C.log(f"刷新用户信息失败 user={user.id}: {e!r}")
         title = display_name(user)[:128]
         topic_id = await _create_forum_topic(title)
         C.topics[key] = topic_id
