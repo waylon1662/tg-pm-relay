@@ -134,6 +134,10 @@ async def main():
                 # 「垃圾私聊」去重行写入 relay.log。
                 from spam_filter import ad_score
                 score, reasons = ad_score(logic.message_text(msg))
+                if key not in C.quarantined:
+                    bscore, breasons = logic._behavior_score(msg)
+                    score += bscore
+                    reasons += breasons
                 ok = await logic.quarantine_message(sender, msg, score, reasons)
                 relay3.log(f"补发隔离复查 user={sender.id} msg={msg.id} ok={ok}")
                 if not ok:
