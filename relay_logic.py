@@ -7,15 +7,17 @@
 
 import asyncio
 import random
+import re
 import time
 
 from telethon import events
-from telethon.tl.functions.contacts import BlockRequest, UnblockRequest
+from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import (
     CreateForumTopicRequest,
     EditForumTopicRequest,
     ForwardMessagesRequest,
+    GetForumTopicsRequest,
     ReadDiscussionRequest,
     SendReactionRequest,
 )
@@ -28,7 +30,10 @@ from telethon.tl.types import (
     ReactionCustomEmoji,
     ReactionEmoji,
     UpdateMessageReactions,
+    User,
 )
+
+from spam_filter import ad_score
 
 C = None  # 核心注入的上下文(register 时赋值)
 
@@ -51,7 +56,12 @@ def register(ctx):
         except Exception:
             pass
     reaction_mine.clear()
+    if not hasattr(C, "quarantined"):
+        C.quarantined = C.state.setdefault("quarantined", {})
+    C.siy_enabled = _cfg("siy_enabled", True) is not False
+    C.dm_enabled = _cfg("dm_enabled", True) is not False
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
+    ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
     # 编辑/删除同步:群编辑/群删除只注册在 bot 侧,私聊编辑/删除只注册在
     # userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
@@ -67,8 +77,13 @@ def register(ctx):
     if old_task is not None:
         old_task.cancel()
     ctx._update_task = asyncio.create_task(_update_loop())
+    # 启动时一次性任务(话题对账):热重载时不再重复跑。
+    if not getattr(ctx, "_startup_done", False):
+        ctx._startup_done = True
+        asyncio.create_task(_startup_tasks())
     return [
         (ctx.user_client, on_user_incoming),
+        (ctx.user_client, on_user_outgoing),
         (ctx.bot_client, on_bot_incoming),
         (ctx.bot_client, on_bot_edited),
         (ctx.user_client, on_user_edited),
@@ -144,6 +159,102 @@ async def _update_loop():
     while True:
         await check_update()
         await asyncio.sleep(6 * 3600)
+
+
+def _cfg(key, default=None):
+    """读 relay.json 里的开关/配置(热重载时重读,改开关不用重启)。"""
+    import json
+    import os
+
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get(key, default)
+    except Exception:
+        return default
+
+
+async def _startup_tasks():
+    """启动时跑一次:话题对账(补映射、清理失效话题)。"""
+    if not _cfg("reconcile_enabled", False):
+        C.log("话题对账未开启(relay.json reconcile_enabled),跳过")
+        return
+    try:
+        await reconcile_topics()
+    except Exception as e:
+        C.log(f"启动对账异常(忽略,不影响中继): {e!r}")
+
+
+async def reconcile_topics():
+    """启动对账:按每个话题第一条信息卡里的 'ID:<user_id>' 重建映射。
+    标题只要名字(不带 ID 后缀),所以从信息卡反推。补齐缺失映射;
+    只清理经确认已失效的话题映射(逐个验活)。只有完整取完话题列表
+    才做清理,取不到或取一半时只补齐、不清理。"""
+    try:
+        found = {}
+        all_topic_ids = set()
+        offset_date = None
+        offset_id = 0
+        offset_topic = 0
+        complete = False
+        while True:
+            res = await C.user_client(GetForumTopicsRequest(
+                peer=C.GROUP_ID, offset_date=offset_date,
+                offset_id=offset_id, offset_topic=offset_topic, limit=100))
+            batch = getattr(res, "topics", []) or []
+            if not batch:
+                complete = True
+                break
+            for t in batch:
+                all_topic_ids.add(t.id)
+                if t.id == 1:
+                    continue  # General 话题不是用户话题,别拿它的消息当信息卡
+                uid = None
+                try:
+                    # 信息卡是话题的第一条消息,必须从最早的开始读
+                    # (get_messages(reply_to=) 给的是最新几条,读不到卡)。
+                    # 老话题的信息卡是本号发的、新的是机器人发的,不按发送者过滤,
+                    # 按卡片形状认:同时含"用户名"和 ID。
+                    async for m in C.user_client.iter_messages(
+                            C.GROUP_ID, limit=6, reply_to=t.id, reverse=True):
+                        txt = getattr(m, "text", "") or ""
+                        if "用户名" not in txt:
+                            continue
+                        mm = re.search(r"ID:\s*(\d+)", txt)
+                        if mm:
+                            uid = mm.group(1)
+                            break
+                except Exception:
+                    pass
+                if uid and (uid not in found or t.id > found[uid]):
+                    found[uid] = t.id
+            if len(batch) < 100:
+                complete = True
+                break
+            last = batch[-1]
+            offset_date = getattr(last, "date", None)
+            offset_id = getattr(last, "id", 0)
+            offset_topic = getattr(last, "id", 0)
+        added = 0
+        for uid, tid in found.items():
+            if C.topics.get(uid) != tid:
+                C.topics[uid] = tid
+                added += 1
+        removed = 0
+        # 清理失效映射默认关闭:群话题列表不含空话题,"不在列表"不等于话题没了,
+        # 误删会丢映射。relay.json 里 "reconcile_cleanup": true 才清理,
+        # 且逐个验活(话题创建消息还在才算活)。
+        if complete and found and _cfg("reconcile_cleanup", False):
+            for uid in list(C.topics):
+                if uid not in found and not await _topic_alive(C.topics[uid]):
+                    del C.topics[uid]
+                    removed += 1
+        if added or removed:
+            C.save_json(C.STATE_PATH, C.state)
+        C.log(f"话题对账完成: 群内 {len(found)} 个用户话题,补齐 {added} 个"
+              f",清理失效 {removed} 个")
+    except Exception as e:
+        C.log(f"话题对账失败(用现有映射继续): {e!r}")
 
 
 def display_name(user):
@@ -324,8 +435,9 @@ async def ensure_spam_topic():
         C.save_json(C.STATE_PATH, C.state)
         header = (
             "🗑 垃圾消息\n"
-            "命中广告关键词的私聊会被转到这里,不单独建话题,并自动拉入 Telegram 官方黑名单。\n"
-            "偶尔扫一眼,误杀的正常消息请在任意话题发 /unblock <对方ID> 解除拉黑,再去原私聊里回复。"
+            "命中广告打分阈值的私聊会被转到这里,不单独建话题,等你复查。\n"
+            "确认是广告:发 /block <ID> 拉黑,或 /report <ID> 举报并拉黑;\n"
+            "误杀:发 /release <ID> 放行,对方的消息会恢复正常中继。"
         )
         await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
         C.log(f"新建垃圾话题 topic={topic_id}")
@@ -400,6 +512,133 @@ async def _forward_spam(sender, message_id, topic_id):
             random_id=[random.getrandbits(63)],
         )
     )
+
+
+# ---------- 广告隔离复查(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
+# 命中广告阈值的私聊进隔离复查话题,不自动拉黑,等复查:
+# /block <ID> 拉黑、/release <ID> 放行、/report <ID> 举报并拉黑。
+
+async def quarantine_message(sender, message, score, reasons):
+    """把疑似广告进隔离复查话题,并记入 state['quarantined'],附 /block /report /release。
+    失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
+    key = str(sender.id)
+    q = C.quarantined.get(key) or {"name": display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M"), "count": 0}
+    q["count"] += 1
+    q["reasons"] = reasons
+    q["sample"] = (getattr(message, "text", None) or "")[:200]
+    C.quarantined[key] = q
+    C.save_json(C.STATE_PATH, C.state)
+    try:
+        topic_id = await ensure_spam_topic()
+        uname = f"@{sender.username}" if getattr(sender, "username", None) else "无"
+        header = (
+            f"🚫 疑似广告(评分 {score})\n"
+            f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
+            f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
+            f"命令: /block {sender.id} 拉黑 /report {sender.id} 举报并拉黑 "
+            f"/release {sender.id} 放行(移回正常话题)"
+        )
+        await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
+        await _forward_spam(sender, message.id, topic_id)
+        C.dedup_log(f"垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={message.id}")
+        C.log(f"疑似广告进隔离复查 user={sender.id} score={score} reasons={reasons}")
+        await maybe_archive(sender)
+        return True
+    except Exception as e:
+        C.log(f"隔离复查失败 user={sender.id}: {e!r}")
+        return False
+
+
+async def quarantine_command(topic_id, target_id, cmd):
+    """在隔离复查话题里对某个被隔离的人执行命令:/block <id> /unblock <id> /release <id> /report <id>"""
+
+    async def note(msg):
+        await C.bot_client.send_message(C.GROUP_ID, msg, reply_to=topic_id)
+
+    key = str(target_id)
+    if cmd == "/block":
+        name = key
+        try:
+            entity = await C.user_client.get_entity(target_id)
+            if entity is not None:
+                name = display_name(entity)
+        except Exception:
+            pass
+        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+        C.quarantined.pop(key, None)
+        C.save_json(C.STATE_PATH, C.state)
+        await block_user(target_id)
+        await note(f"🚫 已拉黑 {name}(ID {target_id}),之后的消息不再转发")
+        C.log(f"隔离话题拉黑 user={target_id}")
+    elif cmd == "/unblock":
+        if key in C.blocked:
+            info = C.blocked.pop(key)
+            C.save_json(C.STATE_PATH, C.state)
+            await unblock_user(target_id)
+            await note(f"✅ 已解除拉黑 {info.get('name', '')}(ID {target_id})")
+            C.log(f"隔离话题解除拉黑 user={target_id}")
+        else:
+            await note("ℹ️ 这个人不在拉黑名单里")
+    elif cmd == "/report":
+        name = key
+        try:
+            entity = await C.user_client.get_entity(user_id)
+            if entity is not None:
+                name = display_name(entity)
+        except Exception:
+            pass
+        if name == key:
+            name = (C.blocked.get(key) or {}).get("name") or key
+        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+        C.quarantined.pop(key, None)
+        C.save_json(C.STATE_PATH, C.state)
+        await block_user(user_id)
+        await note(f"🚫 已举报并拉黑 {name}(ID {user_id})")
+        C.log(f"话题举报 user={user_id}")
+    elif cmd == "/release":
+        if key not in C.quarantined:
+            await note("ℹ️ 这个人不在隔离名单里")
+            return
+        info = C.quarantined.pop(key)
+        C.save_json(C.STATE_PATH, C.state)
+        try:
+            entity = await C.user_client.get_entity(target_id)
+        except Exception:
+            entity = None
+        if entity is None:
+            await note(f"⚠️ 找不到用户 {target_id},放行失败")
+            C.quarantined[key] = info
+            C.save_json(C.STATE_PATH, C.state)
+            return
+        try:
+            tid = await ensure_topic(entity)
+        except Exception as e:
+            await note(f"⚠️ 建正常话题失败:{e}")
+            C.quarantined[key] = info
+            C.save_json(C.STATE_PATH, C.state)
+            return
+        await note(
+            f"✅ 已放行 {info.get('name', '')}(ID {target_id}),"
+            f"已建正常话题,之后的消息正常中继"
+        )
+        C.log(f"隔离放行 user={target_id} topic={tid}")
+    elif cmd == "/report":
+        # 举报:确认是广告,本地拉黑。不在隔离名单里的人也能举报(直接报 ID)。
+        name = key
+        try:
+            entity = await C.user_client.get_entity(target_id)
+            if entity is not None:
+                name = display_name(entity)
+        except Exception:
+            pass
+        if name == key:
+            name = (C.blocked.get(key) or {}).get("name") or key
+        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+        C.quarantined.pop(key, None)
+        C.save_json(C.STATE_PATH, C.state)
+        await block_user(target_id)
+        await note(f"🚫 已举报并拉黑 {name}(ID {target_id})")
+        C.log(f"隔离话题举报 user={target_id}")
 
 
 # ---------- 编辑/删除/已读/表情双向同步(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
@@ -1094,6 +1333,205 @@ async def execute_command(cmd, arg, user_id, topic_id):
             await note("ℹ️ 这个人不在拉黑名单里")
 
 
+# ---------- siy 开话题(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
+# 只开话题、不给对方发任何消息。话题里发 "siy 对方名字",或任意群里
+# 回复别人消息只发 siy。relay.json 里 "siy_enabled": false 可关。
+SIY_CMD_RE = re.compile(r"^siy\s+(.+)$", re.IGNORECASE | re.DOTALL)
+LINK_DELETE_DELAY = 5  # 回复 siy 后群里的话题链接消息停留秒数,到点自动删
+
+
+def _name_matches(user, query):
+    q = query.lower()
+    parts = [getattr(user, "first_name", "") or "",
+             getattr(user, "last_name", "") or "",
+             getattr(user, "username", "") or ""]
+    return any(q in (p or "").lower() for p in parts if p)
+
+
+async def resolve_siy_target(query):
+    """解析 siy 后面的名字,返回 (user, candidates)。
+    user 不为 None 时是唯一匹配;candidates 是多候选时的列表。"""
+    query = (query or "").strip()
+    if not query:
+        return None, []
+    if query.isdigit():
+        try:
+            return await C.user_client.get_entity(int(query)), []
+        except Exception:
+            return None, []
+    uname = query[1:] if query.startswith("@") else query
+    if re.fullmatch(r"[A-Za-z0-9_]{5,32}", uname):
+        try:
+            return await C.user_client.get_entity(uname), []
+        except Exception:
+            pass
+    candidates = []
+    seen = set()
+    try:
+        async for dlg in C.user_client.iter_dialogs(limit=500):
+            if not getattr(dlg, "is_user", False):
+                continue
+            u = dlg.entity
+            if u is None or getattr(u, "id", None) in seen:
+                continue
+            if _name_matches(u, query):
+                seen.add(u.id)
+                candidates.append(u)
+    except Exception as e:
+        C.log(f"siy 本地搜索失败: {e!r}")
+    if not candidates:
+        try:
+            res = await C.user_client(SearchRequest(q=query, limit=10))
+            for u in getattr(res, "users", []) or []:
+                if getattr(u, "id", None) not in seen:
+                    seen.add(u.id)
+                    candidates.append(u)
+        except Exception as e:
+            C.log(f"siy 全局搜索失败: {e!r}")
+    if len(candidates) == 1:
+        return candidates[0], []
+    return None, candidates
+
+
+def _topic_link(tid):
+    """话题直达链接,点开直接进该话题。"""
+    group_num = str(abs(C.GROUP_ID))
+    if group_num.startswith("100"):
+        group_num = group_num[3:]
+    return f"https://t.me/c/{group_num}/{tid}"
+
+
+async def _auto_delete_link(chat_id, msg_id, delay=LINK_DELETE_DELAY):
+    """话题链接消息到点自动删。"""
+    await asyncio.sleep(delay)
+    try:
+        await C.user_client.delete_messages(chat_id, msg_id)
+    except Exception as e:
+        C.log(f"自动删除话题链接失败: {e!r}")
+
+
+async def _topic_note(text, topic_id):
+    """往话题里发一条提示(机器人身份);General 话题(topic 1)不带 reply_to。"""
+    if topic_id and int(topic_id) != 1:
+        return await C.bot_client.send_message(C.GROUP_ID, text, reply_to=int(topic_id))
+    return await C.bot_client.send_message(C.GROUP_ID, text)
+
+
+async def handle_siy_command(topic_id, query):
+    """处理 siy 名字:解析对方,开新话题,回确认(带话题直达链接)。
+    开话题本身不给对方发任何消息,对方只在用户在新话题里打字后才收到私聊。
+    名字支持:纯数字 ID、@用户名、裸用户名、显示名(搜本地会话+全局搜索)。"""
+    query = (query or "").strip()
+
+    async def note(msg):
+        await _topic_note(msg, topic_id)
+
+    if not query:
+        await note("用法: siy 对方名字 (用户名、ID 或显示名)\n"
+                   "例: siy someone 或 siy 123456")
+        return
+    user, candidates = await resolve_siy_target(query)
+    if user is not None:
+        if getattr(user, "bot", False) or user.id == C.ME_ID:
+            await note("⚠️ 机器人和自己没法开话题私聊")
+            return
+        if str(user.id) in C.blocked:
+            await note(f"⚠️ {display_name(user)}(ID {user.id}) 在拉黑名单里,"
+                       "先 /unblock 再开话题")
+            return
+        try:
+            tid = await ensure_topic(user)
+        except Exception as e:
+            await note(f"⚠️ 开话题失败: {e}")
+            return
+        uname = f"@{user.username}" if getattr(user, "username", None) else "(无用户名)"
+        await note(
+            f"✅ 已开新话题: {display_name(user)} {uname} (ID {user.id})\n"
+            f"点这里进入: {_topic_link(tid)}\n"
+            "直接在那个话题里打字,就会私聊发给对方"
+        )
+        C.log(f"siy 开话题 user={user.id} topic={tid} query={query!r}")
+        return
+    if candidates:
+        lines = [f"找到 {len(candidates)} 个匹配,请用 @用户名或 ID 重新指定:"]
+        for u in candidates[:10]:
+            uname = f"@{u.username}" if getattr(u, "username", None) else "(无用户名)"
+            lines.append(f"• {display_name(u)} {uname} ID {u.id}")
+        lines.append("例: siy someone 或 siy 123456")
+        await note("\n".join(lines))
+        return
+    await note(f"找不到 “{query}”,请确认对方的 @用户名、ID 或显示名是否正确")
+
+
+async def handle_reply_siy(event):
+    """回复 siy:在任何群里回复别人消息,只发 siy,就给被回复的人开/续话题。
+    成功后把群里那条 siy 原地改成话题链接,LINK_DELETE_DELAY 秒后自动删。
+    返回 True 表示这条就是回复 siy 触发;False 表示不是有效的回复触发。"""
+    rt = event.message.reply_to
+    if rt is None or getattr(rt, "reply_to_msg_id", None) is None:
+        return False
+    try:
+        replied = await event.get_reply_message()
+    except Exception:
+        return False
+    if replied is None:
+        return False
+    if isinstance(getattr(replied, "action", None), MessageActionTopicCreate):
+        return False
+    try:
+        sender = await replied.get_sender()
+    except Exception:
+        return False
+    if sender is None or not isinstance(sender, User):
+        return False
+    if getattr(sender, "bot", False) or sender.id == C.ME_ID:
+        return False
+    if str(sender.id) in C.blocked:
+        return False
+    try:
+        existed = str(sender.id) in C.topics
+        tid = await ensure_topic(sender)
+        uname = f"@{sender.username}" if getattr(sender, "username", None) else "(无用户名)"
+        verb = "已在旧话题继续" if existed else "已开新话题"
+        await C.bot_client.send_message(
+            C.GROUP_ID,
+            f"✅ {verb}: {display_name(sender)} {uname} (ID {sender.id})\n"
+            f"点这里进入: {_topic_link(tid)}\n"
+            "直接在那个话题里打字,就会私聊发给对方",
+            reply_to=tid,
+        )
+        link_text = (
+            f"✅ {'旧话题' if existed else '已开话题'}: {display_name(sender)}\n"
+            f"点这里进入: {_topic_link(tid)}"
+        )
+        try:
+            await event.message.edit(link_text)
+        except Exception as e:
+            C.log(f"编辑 siy 触发消息失败,改删: {e!r}")
+            try:
+                await event.message.delete()
+            except Exception:
+                pass
+        else:
+            asyncio.create_task(_auto_delete_link(event.chat_id, event.message.id))
+        C.log(f"回复 siy 开话题 user={sender.id} topic={tid} chat={event.chat_id}")
+    except Exception as e:
+        C.log(f"回复 siy 处理失败 user={sender.id}: {e!r}")
+    return True
+
+
+async def on_user_outgoing(event):
+    """号端发出的消息(只处理群里):回复 siy 触发。
+    中继群话题里的正常回复由机器人侧处理,这里只认回复 siy。"""
+    if not event.is_group:
+        return
+    if is_replay(event.message):
+        return
+    text = (event.message.text or "").strip()
+    if getattr(C, "siy_enabled", True) and text.lower() == "siy":
+        await handle_reply_siy(event)
+
+
 # ---------- 事件 ----------
 
 async def on_user_incoming(event):
@@ -1115,25 +1553,17 @@ async def on_user_incoming(event):
     if str(sender.id) in C.blocked:
         C.log(f"已拉黑,丢弃私聊 user={sender.id}")
         return
-    if not is_contact and str(sender.id) not in C.topics and (C.is_spam(message_text(event.message)) or _emoji_ad(event.message)):
-        try:
-            topic_id = await ensure_spam_topic()
-            await _forward_spam(sender, event.message.id, topic_id)
-            C.dedup_log(f"垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={event.message.id}")
-            C.log(f"垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={event.message.id}")
-            key = str(sender.id)
-            if key not in C.blocked:
-                C.blocked[key] = {"name": display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M")}
-                C.save_json(C.STATE_PATH, C.state)
-                await block_user(sender.id)
-                C.log(f"垃圾匹配,自动拉黑 user={sender.id}")
-            if key not in C.spam_seen:
-                C.spam_seen.append(key)
-                C.save_json(C.STATE_PATH, C.state)
-                await maybe_archive(sender)
-        except Exception as e:
-            C.log(f"垃圾转发失败 user={sender.id}: {e!r}")
+    if is_replay(event.message):
+        C.log(f"跳过重放的旧私聊 user={sender.id} msg={event.message.id}")
         return
+    key = str(sender.id)
+    # 广告隔离复查:联系人/已有话题免检;已被隔离的发信人直接进隔离复查。
+    if not is_contact and key not in C.topics:
+        score, reasons = ad_score(message_text(event.message))
+        if key in C.quarantined or C.is_spam(message_text(event.message)) or _emoji_ad(event.message):
+            if await quarantine_message(sender, event.message, score, reasons):
+                return
+            # 隔离失败(比如话题创建失败)时按正常流程转发,不丢消息。
     try:
         is_new_topic = str(sender.id) not in C.topics
         topic_id = await ensure_topic(sender)
@@ -1170,6 +1600,8 @@ async def on_bot_incoming(event):
     sender = await event.get_sender()
     if sender is None or sender.id != C.ME_ID:
         return
+    if is_replay(msg):
+        return  # 重放的旧回复不重发给对方
     rt = msg.reply_to
     topic_id = None
     if rt is not None:
@@ -1180,6 +1612,16 @@ async def on_bot_incoming(event):
         topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload 命令)
     text0 = (msg.text or "").strip()
     if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
+        if not getattr(C, "dm_enabled", True):
+            try:
+                note = await C.bot_client.send_message(
+                    C.GROUP_ID, "⚠️ 主动私聊已关闭(relay.json 里把 dm_enabled 设为 true 开启)",
+                    reply_to=int(topic_id) if int(topic_id) != 1 else None,
+                )
+                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
+            except Exception:
+                pass
+            return
         asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
         await handle_dm_command(msg, text0, int(topic_id))
         return
@@ -1191,6 +1633,29 @@ async def on_bot_incoming(event):
             reply_to=int(topic_id) if int(topic_id) != 1 else None,
         )
         return
+    # siy 指令:整条消息以 siy + 空白开头才触发(或只发 siy 显示用法)。
+    # siy_enabled=false 时只提示、不执行、不转发(否则原文会被当成普通回复发给对方)。
+    m = SIY_CMD_RE.match(text0)
+    if m or text0.lower() == "siy":
+        if not getattr(C, "siy_enabled", True):
+            try:
+                note = await C.bot_client.send_message(
+                    C.GROUP_ID, "⚠️ siy 开话题已关闭(relay.json 里把 siy_enabled 设为 true 开启)",
+                    reply_to=int(topic_id) if int(topic_id) != 1 else None,
+                )
+                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
+            except Exception:
+                pass
+            return
+        await handle_siy_command(int(topic_id), m.group(1) if m else "")
+        return
+    # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
+    if int(topic_id) == C.state.get("spam_topic"):
+        parts0 = text0.split()
+        if len(parts0) == 2 and parts0[0].lower() in ("/block", "/unblock", "/release", "/report") \
+                and parts0[1].isdigit():
+            await quarantine_command(int(topic_id), int(parts0[1]), parts0[0].lower())
+            return
     user_id = None
     for uid, tid in C.topics.items():
         if int(tid) == int(topic_id):
@@ -1207,7 +1672,7 @@ async def on_bot_incoming(event):
     media = getattr(msg, "media", None)
     if isinstance(media, MessageMediaWebPage):
         media = None
-    if not media and cmd in ("/block", "/unblock", "/blocklist"):
+    if not media and cmd in ("/block", "/unblock", "/blocklist", "/report"):
         await execute_command(cmd, arg, user_id, int(topic_id))
         return
     try:
