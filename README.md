@@ -11,6 +11,7 @@
 - **主动私聊**：任意话题发 `/dm @用户名 想说的话`，自动建话题并以你的名义发首条，对方回复自动进话题。
 - **热重载**：改 `relay_logic.py` 或 `spam_filter.py` 后自动生效，连接不断；话题发 `/reload` 可手动重载；新代码写错时保留旧逻辑，服务不会挂。
 - **保推送**：脚本让账号保持离线状态，避免常连在线压掉手机私聊推送。
+- **版本自查**：启动时和每 6 小时自动查一次本仓库最新提交，有新版本时在话题群里提示（常驻部署不用重启也能收到）；不想收提示可在 `relay.json` 里加 `"update_notify": false`（只记日志）。
 
 ## 原理
 
@@ -27,7 +28,7 @@
 2. **建机器人**：找 @BotFather 建一个机器人，拿到 token；关闭它的 Group Privacy（`/setprivacy` 设为 Disable），否则它读不到群消息。
 3. **拿 api_id/api_hash**：到 https://my.telegram.org 登录后创建应用，拿到 api_id 和 api_hash。
 4. **填配置**（复制示例文件改名）：
-   - `relay.json.example` → `relay.json`：填 `group_id`（话题群 ID，负数）、`bot_id`、`bot_username`；`handoff_group_id` 可选（媒体中转群，不填则用机器人私聊中转）；`orig_relay_log` 可选（旧版去重日志路径，一般留空）。
+   - `relay.json.example` → `relay.json`：填 `group_id`（话题群 ID，负数）、`bot_id`、`bot_username`；`handoff_group_id` 可选（媒体中转群，不填则用机器人私聊中转）；`orig_relay_log` 可选（旧版去重日志路径，一般留空）；`update_notify` 可选（版本自查提示，默认开，设 `false` 则只记日志）。
    - `tg-api.json.example` → `tg-api.json`：填 `api_id`、`api_hash`。
    - `bot-token.txt.example` → `bot-token.txt`：只放机器人 token 一行。
 5. **装依赖并首次登录**：
