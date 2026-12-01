@@ -1649,14 +1649,27 @@ async def on_user_outgoing(event):
 
 
 async def handle_topics_command(topic_id):
-    """/topics:列出所有话题(名字+直达链接),人多时找话题不用翻。"""
+    """/topics:列出所有话题(昵称+@用户名+ID+直达链接),人多时找话题不用翻。"""
     if not C.topics:
         await _topic_note("还没有任何话题", topic_id)
         return
     lines = [f"📋 共 {len(C.topics)} 个话题:"]
     for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
-        name = C.titles.get(uid) or f"用户 {uid}"
-        lines.append(f"• {name} (ID {uid}) {_topic_link(tid)}")
+        name = C.titles.get(uid)
+        username = None
+        try:
+            ent = await C.user_client.get_entity(int(uid))
+            disp = " ".join(
+                x for x in [getattr(ent, "first_name", None), getattr(ent, "last_name", None)] if x
+            ).strip()
+            if disp:
+                name = disp
+            username = getattr(ent, "username", None)
+        except Exception:
+            pass
+        name = name or "未知用户"
+        uname = f"@{username}" if username else "(无用户名)"
+        lines.append(f"• {name} {uname} (ID {uid}) {_topic_link(tid)}")
     await _topic_note("\n".join(lines), topic_id)
 
 
