@@ -10,7 +10,7 @@ import random
 import re
 import time
 
-from telethon import events
+from telethon import Button, events
 from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import (
@@ -63,6 +63,7 @@ def register(ctx):
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
+    ctx.bot_client.add_event_handler(on_bot_callback, events.CallbackQuery)
     # 编辑/删除同步:群编辑/群删除只注册在 bot 侧,私聊编辑/删除只注册在
     # userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
     ctx.bot_client.add_event_handler(on_bot_edited, events.MessageEdited(incoming=True))
@@ -85,6 +86,7 @@ def register(ctx):
         (ctx.user_client, on_user_incoming),
         (ctx.user_client, on_user_outgoing),
         (ctx.bot_client, on_bot_incoming),
+        (ctx.bot_client, on_bot_callback),
         (ctx.bot_client, on_bot_edited),
         (ctx.user_client, on_user_edited),
         (ctx.bot_client, on_bot_deleted),
@@ -535,10 +537,16 @@ async def quarantine_message(sender, message, score, reasons):
             f"🚫 疑似广告(评分 {score})\n"
             f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
             f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
-            f"命令: /block {sender.id} 拉黑 /report {sender.id} 举报并拉黑 "
-            f"/release {sender.id} 放行(移回正常话题)"
+            "点下面的按钮处理(命令也还能用:/block /report /release <ID>)"
         )
-        await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
+        await C.bot_client.send_message(
+            C.GROUP_ID, header, reply_to=topic_id,
+            buttons=[[
+                Button.inline("🚫 拉黑", f"q:block:{sender.id}".encode()),
+                Button.inline("🚫 拉黑+举报", f"q:report:{sender.id}".encode()),
+                Button.inline("✅ 放行", f"q:release:{sender.id}".encode()),
+            ]],
+        )
         await _forward_spam(sender, message.id, topic_id)
         C.dedup_log(f"垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={message.id}")
         C.log(f"疑似广告进隔离复查 user={sender.id} score={score} reasons={reasons}")
@@ -639,6 +647,53 @@ async def quarantine_command(topic_id, target_id, cmd):
         await block_user(target_id)
         await note(f"🚫 已举报并拉黑 {name}(ID {target_id})")
         C.log(f"隔离话题举报 user={target_id}")
+
+
+async def on_bot_callback(event):
+    """隔离复查按钮:点拉黑/拉黑+举报/放行直接处理,不用记命令。"""
+    if event.sender_id != C.ME_ID:
+        try:
+            await event.answer("只有主人能点这个")
+        except Exception:
+            pass
+        return
+    try:
+        data = (event.data or b"").decode()
+    except Exception:
+        return
+    parts = data.split(":")
+    if len(parts) != 3 or parts[0] != "q" or not parts[2].isdigit():
+        return
+    action, uid = parts[1], int(parts[2])
+    cmd = {"block": "/block", "report": "/report", "release": "/release"}.get(action)
+    if not cmd:
+        return
+    label = {"block": "已拉黑", "report": "已拉黑+举报", "release": "已放行"}[action]
+    topic_id = C.state.get("spam_topic")
+    try:
+        await quarantine_command(topic_id, uid, cmd)
+    except Exception as e:
+        C.log(f"按钮处理失败 action={action} user={uid}: {e!r}")
+        try:
+            await event.answer(f"处理失败:{e}")
+        except Exception:
+            pass
+        return
+    # 把按钮所在的那条说明改成已处理并去掉按钮,免得重复点。
+    try:
+        msg = await event.get_message()
+        if msg is not None:
+            await C.bot_client.edit_message(
+                C.GROUP_ID, msg.id,
+                text=(msg.text or "") + f"\n✔ {label}",
+                buttons=None,
+            )
+    except Exception as e:
+        C.log(f"按钮说明改已处理失败: {e!r}")
+    try:
+        await event.answer(label)
+    except Exception:
+        pass
 
 
 # ---------- 编辑/删除/已读/表情双向同步(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
