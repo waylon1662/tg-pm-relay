@@ -267,7 +267,10 @@ async def reconcile_topics():
             offset_id = getattr(last, "id", 0)
             offset_topic = getattr(last, "id", 0)
         added = 0
+        blocked = C.state.get("blocked", {})
         for uid, tid in found.items():
+            if uid in blocked:
+                continue  # 已拉黑的人不重建映射(2026-12-02)
             if C.topics.get(uid) != tid:
                 C.topics[uid] = tid
                 added += 1
@@ -1654,7 +1657,10 @@ async def handle_topics_command(topic_id):
         await _topic_note("还没有任何话题", topic_id)
         return
     lines = [f"📋 共 {len(C.topics)} 个话题:"]
+    blocked = C.state.get("blocked", {})
     for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
+        if uid in blocked:
+            continue  # 已拉黑的不列(2026-12-02)
         name = C.titles.get(uid)
         username = None
         try:
