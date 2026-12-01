@@ -407,12 +407,17 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay):
-    """延迟删除群消息(/dm 命令 1 秒、提示 10 秒,2026-11-29)。"""
+    """延迟删除群消息。指令 1 秒后删;提示留着不删(2026-12-02)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(C.GROUP_ID, msg_ids)
     except Exception as e:
         C.log(f"自动删除失败 ids={msg_ids}: {e!r}")
+
+
+def _del_cmd(msg):
+    """指令消息 1 秒后自动删(2026-12-02:所有指令都自动删,机器人提示留着)。"""
+    asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
 
 
 async def maybe_archive(user):
@@ -1291,7 +1296,6 @@ async def handle_dm_command(msg, text, from_topic_id):
             sent_note = await C.bot_client.send_message(C.GROUP_ID, t, reply_to=target)
         else:
             sent_note = await C.bot_client.send_message(C.GROUP_ID, t)
-        asyncio.create_task(_delete_later(C.bot_client, [sent_note.id], 10))
 
     rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
     if not rest:
@@ -1748,17 +1752,19 @@ async def on_bot_incoming(event):
                     C.GROUP_ID, "⚠️ 主动私聊已关闭(relay.json 里把 dm_enabled 设为 true 开启)",
                     reply_to=int(topic_id) if int(topic_id) != 1 else None,
                 )
-                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
             except Exception:
                 pass
+            _del_cmd(msg)
             return
-        asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
+        _del_cmd(msg)
         await handle_dm_command(msg, text0, int(topic_id))
         return
     if first_cmd == "/topics":
+        _del_cmd(msg)
         await handle_topics_command(int(topic_id))
         return
     if first_cmd == "/reload":
+        _del_cmd(msg)
         ok, info = await C.request_reload()
         await C.bot_client.send_message(
             C.GROUP_ID,
@@ -1776,10 +1782,11 @@ async def on_bot_incoming(event):
                     C.GROUP_ID, "⚠️ siy 开话题已关闭(relay.json 里把 siy_enabled 设为 true 开启)",
                     reply_to=int(topic_id) if int(topic_id) != 1 else None,
                 )
-                asyncio.create_task(_delete_later(C.bot_client, [note.id], 10))
             except Exception:
                 pass
+            _del_cmd(msg)
             return
+        _del_cmd(msg)
         await handle_siy_command(int(topic_id), m.group(1) if m else "")
         return
     # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
@@ -1787,6 +1794,7 @@ async def on_bot_incoming(event):
         parts0 = text0.split()
         if len(parts0) == 2 and parts0[0].split("@")[0].lower() in ("/block", "/unblock", "/release", "/report") \
                 and parts0[1].isdigit():
+            _del_cmd(msg)
             await quarantine_command(int(topic_id), int(parts0[1]), parts0[0].split("@")[0].lower())
             return
     user_id = None
@@ -1806,6 +1814,7 @@ async def on_bot_incoming(event):
     if isinstance(media, MessageMediaWebPage):
         media = None
     if not media and cmd in ("/block", "/unblock", "/blocklist", "/report"):
+        _del_cmd(msg)
         await execute_command(cmd, arg, user_id, int(topic_id))
         return
     try:
