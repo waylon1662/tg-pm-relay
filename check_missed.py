@@ -6,7 +6,7 @@
 例外:--dry-run 只列候选不转发、不写状态,用 session 副本只读跑,不用停 relay。
 
 逻辑与 relay_logic.on_user_incoming 一致:bot/官方号/已拉黑/已注销跳过;
-联系人/已有话题免垃圾过滤;陌生人垃圾进垃圾话题+官方拉黑+归档一次;
+联系人/已有话题免垃圾过滤;陌生人垃圾进隔离复查话题(不自动拉黑,等复查);
 其余进各自话题(没有就新建,含信息卡)。relay.log 里已转发过的 (user,msg) 跳过。
 
 CUTOFF = 2026-11-30 18:19 CST:误删事故后 relay.log 去重记录被清空,
@@ -50,6 +50,8 @@ async def main():
 
     logic = relay3._load_logic_module()
     C = relay3.ctx
+    if not hasattr(C, "quarantined"):
+        C.quarantined = C.state.setdefault("quarantined", {})
 
     tmp = None
     if DRY:
@@ -123,23 +125,21 @@ async def main():
             continue
         try:
             is_contact = logic.is_contact_user(sender)
-            if not is_contact and str(sender.id) not in C.topics and (
-                C.is_spam(logic.message_text(msg)) or logic._emoji_ad(msg)
+            key = str(sender.id)
+            if not is_contact and key not in C.topics and (
+                key in C.quarantined
+                or C.is_spam(logic.message_text(msg)) or logic._emoji_ad(msg)
             ):
-                topic_id = await logic.ensure_spam_topic()
-                await logic._forward_spam(sender, msg.id, topic_id)
-                C.dedup_log(f"补发垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={msg.id}")
-                relay3.log(f"补发垃圾私聊 user={sender.id} -> spam topic={topic_id} msg={msg.id}")
-                key = str(sender.id)
-                if key not in C.blocked:
-                    C.blocked[key] = {"name": logic.display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M")}
-                    C.save_json(C.STATE_PATH, C.state)
-                    await logic.block_user(sender.id)
-                    relay3.log(f"垃圾匹配,自动拉黑 user={sender.id}")
-                if key not in C.spam_seen:
-                    C.spam_seen.append(key)
-                    C.save_json(C.STATE_PATH, C.state)
-                    await logic.maybe_archive(sender)
+                # 与主流程一致:进隔离复查,不自动拉黑;quarantine_message 自带
+                # 「垃圾私聊」去重行写入 relay.log。
+                from spam_filter import ad_score
+                score, reasons = ad_score(logic.message_text(msg))
+                ok = await logic.quarantine_message(sender, msg, score, reasons)
+                relay3.log(f"补发隔离复查 user={sender.id} msg={msg.id} ok={ok}")
+                if not ok:
+                    topic_id = await logic.ensure_topic(sender)
+                    await logic.post_inbound(sender, msg, topic_id)
+                    relay3.log(f"补转发漏掉的私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
             else:
                 topic_id = await logic.ensure_topic(sender)
                 # post_inbound 自带「转发私聊」去重行写入 relay.log
