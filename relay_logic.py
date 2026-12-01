@@ -38,6 +38,19 @@ def register(ctx):
 UPDATE_REPO = "waylon1662/tg-pm-relay"
 
 
+def _update_notify_enabled():
+    """relay.json 里 update_notify=false 时只记日志、不往群里发提示。"""
+    import json
+    import os
+
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "relay.json")
+        with open(path, encoding="utf-8") as f:
+            return json.load(f).get("update_notify", True) is not False
+    except Exception:
+        return True
+
+
 def _fetch_latest_commit():
     import json
     import urllib.request
@@ -69,6 +82,8 @@ async def check_update():
         C.state["update_check_sha"] = sha
         C.save_json(C.STATE_PATH, C.state)
         C.log(f"版本自查:发现新版本 {sha[:7]} {msg}")
+        if not _update_notify_enabled():
+            return
         try:
             await C.bot_client.send_message(
                 C.GROUP_ID,
