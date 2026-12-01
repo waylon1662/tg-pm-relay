@@ -1752,8 +1752,8 @@ async def handle_topics_command(topic_id):
             pass
         name = name or "未知用户"
         uname = f"@{username}" if username else "(无用户名)"
-        lines.append(f"• {name} {uname} (ID {uid}) {_topic_link(tid)}")
-    sent = await _topic_note("\n".join(lines), topic_id)
+        lines.append(f"◆ {name} {uname} (ID {uid})\n{_topic_link(tid)}")
+    sent = await _topic_note("\n\n".join(lines), topic_id)
     # 列表 1 分钟后自动删,不占地方(2026-12-02)
     asyncio.create_task(_delete_later(C.bot_client, [sent.id], 60))
 
