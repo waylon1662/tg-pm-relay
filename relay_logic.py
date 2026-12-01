@@ -175,6 +175,7 @@ BOT_COMMANDS = [
     ("report", "举报并拉黑当前话题的对方"),
     ("release", "放行被隔离的人:/release <ID>(隔离话题里用)"),
     ("reload", "热重载逻辑层"),
+    ("topics", "列出所有话题和直达链接"),
 ]
 
 
@@ -1615,6 +1616,18 @@ async def on_user_outgoing(event):
         await handle_reply_siy(event)
 
 
+async def handle_topics_command(topic_id):
+    """/topics:列出所有话题(名字+直达链接),人多时找话题不用翻。"""
+    if not C.topics:
+        await _topic_note("还没有任何话题", topic_id)
+        return
+    lines = [f"📋 共 {len(C.topics)} 个话题:"]
+    for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
+        name = C.titles.get(uid) or f"用户 {uid}"
+        lines.append(f"• {name} (ID {uid}) {_topic_link(tid)}")
+    await _topic_note("\n".join(lines), topic_id)
+
+
 # ---------- 事件 ----------
 
 async def on_user_incoming(event):
@@ -1708,6 +1721,9 @@ async def on_bot_incoming(event):
             return
         asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
         await handle_dm_command(msg, text0, int(topic_id))
+        return
+    if first_cmd == "/topics":
+        await handle_topics_command(int(topic_id))
         return
     if first_cmd == "/reload":
         ok, info = await C.request_reload()
