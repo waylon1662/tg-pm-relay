@@ -48,10 +48,40 @@
 | 命令 | 说明 |
 |---|---|
 | `/dm @用户名 [消息]` | 主动私聊陌生人，自动建话题；不带消息则只建话题 |
+| `siy 对方名字` | 只开话题、不发消息；名字支持 @用户名/ID/显示名（搜会话+全局搜索） |
 | `/block` | 拉黑当前话题的对方（进 Telegram 官方黑名单） |
 | `/unblock [ID]` | 解除拉黑 |
 | `/blocklist` | 看拉黑名单 |
+| `/report` | 举报并拉黑当前话题的对方 |
 | `/reload` | 手动热重载逻辑层 |
+
+## 广告隔离复查
+
+命中广告打分阈值的私聊不再直接自动拉黑，而是进「🗑 垃圾消息」隔离复查话题（附评分和原因），等你复查：
+
+- `/block <ID>`：确认是广告，拉黑
+- `/report <ID>`：举报并拉黑
+- `/release <ID>`：误杀放行，建正常话题，之后的消息正常中继
+- `/unblock <ID>`：解除拉黑
+
+已隔离的人后续消息继续进隔离话题，直到你处理。联系人和已有话题的人免检。
+
+## siy 开话题
+
+想主动找某人聊、又不想先发消息打扰：
+
+- 任意话题里发 `siy 对方名字`（@用户名/数字 ID/显示名都行），开好话题后去里面打字即私聊发出
+- 任意群里**回复**别人消息只发 `siy`，给被回复的人开/续话题；群里那条 siy 会变成话题链接，5 秒后自动删
+
+`relay.json` 里 `"siy_enabled": false` 可关（默认开），`"dm_enabled": false` 可关 `/dm`。
+
+## 启动对账
+
+`relay.json` 里 `"reconcile_enabled": true` 后，每次启动会按每个话题第一条信息卡里的 ID 重建话题映射——`state3.json` 丢了也能恢复。只补映射、不删（清理失效映射需另开 `"reconcile_cleanup": true`）。
+
+## 重放防护
+
+重启后 Telegram 重放的旧消息（早于启动前 30 分钟）会被跳过，不会把旧回复重复发给对方。断线期间漏掉的消息用 `check_missed.py` 补查（先停服务再跑，或 `--dry-run` 只读预演）。
 
 ## 热重载
 
@@ -73,4 +103,4 @@
 
 ## 致谢
 
-本项目的原版转发脚本（relay.py）出自 [@xxzhil](https://github.com/xxzhil)，在此基础上改造为机器人话题版并持续维护。编辑/删除/已读/贴表情双向同步移植自 [@xxzhil](https://github.com/xxzhil) 的 [Pm-Relay](https://github.com/xxzhil/Pm-Relay)。感谢原作者的开源分享。
+本项目的原版转发脚本（relay.py）出自 [@xxzhil](https://github.com/xxzhil)，在此基础上改造为机器人话题版并持续维护。编辑/删除/已读/贴表情双向同步、广告隔离复查、siy 开话题、重放防护与启动对账移植自 [@xxzhil](https://github.com/xxzhil) 的 [Pm-Relay](https://github.com/xxzhil/Pm-Relay)。感谢原作者的开源分享。
