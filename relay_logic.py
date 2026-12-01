@@ -139,6 +139,34 @@ def message_text(msg):
     return text
 
 
+def _emoji_ad(msg):
+    """纯自定义表情拼字的 ToDo 广告(2026-12-01 漏网:ToDo 标题/条目全是 ✨ 占位
+    + MessageEntityCustomEmoji,真实文案在表情图里,文本过滤看不见)。
+    判定:ToDo 且自定义表情实体 >=8 个,且去掉 ✨/空白后没有真实文字。"""
+    try:
+        todo = getattr(getattr(msg, "media", None), "todo", None)
+        if todo is None:
+            return False
+        texts = [_plain(getattr(todo, "title", None))]
+        items = getattr(todo, "items", None) or getattr(todo, "list", None) or []
+        for it in items:
+            texts.append(_plain(getattr(it, "title", None) or getattr(it, "text", None)))
+        real = "".join(texts)
+        for ch in "✨⭐🌟💫\u200b\u200c\u200d\u2060\ufeff \t\n":
+            real = real.replace(ch, "")
+        if real:
+            return False
+        count = 0
+        holders = [getattr(todo, "title", None)] + [getattr(it, "title", None) for it in items]
+        for h in holders:
+            for e in getattr(h, "entities", None) or []:
+                if type(e).__name__ == "MessageEntityCustomEmoji":
+                    count += 1
+        return count >= 8
+    except Exception:
+        return False
+
+
 def _cap(d, limit=3000):
     if len(d) > limit:
         for k in list(d)[: len(d) - limit]:
@@ -667,7 +695,7 @@ async def on_user_incoming(event):
     if str(sender.id) in C.blocked:
         C.log(f"已拉黑,丢弃私聊 user={sender.id}")
         return
-    if not is_contact and str(sender.id) not in C.topics and C.is_spam(message_text(event.message)):
+    if not is_contact and str(sender.id) not in C.topics and (C.is_spam(message_text(event.message)) or _emoji_ad(event.message)):
         try:
             topic_id = await ensure_spam_topic()
             await _forward_spam(sender, event.message.id, topic_id)
