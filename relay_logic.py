@@ -27,11 +27,14 @@ def register(ctx):
     C = ctx
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
-    asyncio.create_task(check_update())
+    old_task = getattr(ctx, "_update_task", None)
+    if old_task is not None:
+        old_task.cancel()
+    ctx._update_task = asyncio.create_task(_update_loop())
     return [(ctx.user_client, on_user_incoming), (ctx.bot_client, on_bot_incoming)]
 
 
-# ---------- 版本自查(2026-12-01):启动/重载时查 GitHub 最新提交 ----------
+# ---------- 版本自查(2026-12-01):启动时查一次,之后每 6 小时查一次 GitHub 最新提交 ----------
 UPDATE_REPO = "waylon1662/tg-pm-relay"
 
 
@@ -75,6 +78,12 @@ async def check_update():
             C.log(f"版本提示发送失败: {e!r}")
     else:
         C.log("版本自查:已是最新")
+
+
+async def _update_loop():
+    while True:
+        await check_update()
+        await asyncio.sleep(6 * 3600)
 
 
 def display_name(user):
