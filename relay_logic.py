@@ -27,7 +27,54 @@ def register(ctx):
     C = ctx
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
+    asyncio.create_task(check_update())
     return [(ctx.user_client, on_user_incoming), (ctx.bot_client, on_bot_incoming)]
+
+
+# ---------- 版本自查(2026-12-01):启动/重载时查 GitHub 最新提交 ----------
+UPDATE_REPO = "waylon1662/tg-pm-relay"
+
+
+def _fetch_latest_commit():
+    import json
+    import urllib.request
+
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/commits?per_page=1"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "tg-pm-relay", "Accept": "application/vnd.github+json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    c = data[0]
+    return c["sha"], c["commit"]["message"].split("\n")[0], c["commit"]["committer"]["date"]
+
+
+async def check_update():
+    try:
+        sha, msg, date = await asyncio.to_thread(_fetch_latest_commit)
+    except Exception as e:
+        C.log(f"版本自查失败: {e!r}")
+        return
+    last = C.state.get("update_check_sha")
+    if last is None:
+        C.state["update_check_sha"] = sha
+        C.save_json(C.STATE_PATH, C.state)
+        C.log(f"版本自查:已记录当前版本 {sha[:7]}")
+        return
+    if sha != last:
+        C.state["update_check_sha"] = sha
+        C.save_json(C.STATE_PATH, C.state)
+        C.log(f"版本自查:发现新版本 {sha[:7]} {msg}")
+        try:
+            await C.bot_client.send_message(
+                C.GROUP_ID,
+                f"🔔 转发脚本有新版本\n最新提交:{msg}({date[:10]})\n仓库:https://github.com/{UPDATE_REPO}",
+            )
+        except Exception as e:
+            C.log(f"版本提示发送失败: {e!r}")
+    else:
+        C.log("版本自查:已是最新")
 
 
 def display_name(user):
