@@ -16,8 +16,19 @@ from telethon.tl.functions.messages import (
     CreateForumTopicRequest,
     EditForumTopicRequest,
     ForwardMessagesRequest,
+    ReadDiscussionRequest,
+    SendReactionRequest,
 )
-from telethon.tl.types import InputFolderPeer, MessageActionTopicCreate, MessageMediaWebPage
+from telethon.tl.types import (
+    InputFolderPeer,
+    MessageActionTopicCreate,
+    MessageMediaWebPage,
+    PeerChannel,
+    PeerUser,
+    ReactionCustomEmoji,
+    ReactionEmoji,
+    UpdateMessageReactions,
+)
 
 C = None  # 核心注入的上下文(register 时赋值)
 
@@ -25,13 +36,47 @@ C = None  # 核心注入的上下文(register 时赋值)
 def register(ctx):
     global C
     C = ctx
+    # 编辑/删除/已读/表情同步映射(2026-12-02 移植自 xxzhil/Pm-Relay):
+    # 热重载后模块是新的,内存索引从 state 重建。
+    if not hasattr(C, "sync_map"):
+        C.sync_map = C.state.setdefault("sync_map", {})
+    if not hasattr(C, "sync_rev"):
+        C.sync_rev = C.state.setdefault("sync_rev", {})
+    if not hasattr(C, "start_ts"):
+        C.start_ts = time.time()
+    _sync_index.clear()
+    for _v in list(C.sync_map.values()):
+        try:
+            _sync_index.setdefault(int(_v[2]), set()).add(int(_v[1]))
+        except Exception:
+            pass
+    reaction_mine.clear()
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
+    # 编辑/删除同步:群编辑/群删除只注册在 bot 侧,私聊编辑/删除只注册在
+    # userbot 侧——两边都会收到同一条更新,注册两边会重复执行。
+    ctx.bot_client.add_event_handler(on_bot_edited, events.MessageEdited(incoming=True))
+    ctx.user_client.add_event_handler(on_user_edited, events.MessageEdited(incoming=True))
+    ctx.bot_client.add_event_handler(on_bot_deleted, events.MessageDeleted)
+    ctx.user_client.add_event_handler(on_user_deleted, events.MessageDeleted)
+    # 已读同步:对方已读私聊 -> 话题消息标已读(双勾),只注册在 userbot 侧。
+    ctx.user_client.add_event_handler(on_user_read, events.MessageRead)
+    # 贴表情同步:只注册在 userbot 侧(userbot 同时在群和私聊里,bot 不在私聊里)。
+    ctx.user_client.add_event_handler(on_user_reaction, events.Raw(types=UpdateMessageReactions))
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
     ctx._update_task = asyncio.create_task(_update_loop())
-    return [(ctx.user_client, on_user_incoming), (ctx.bot_client, on_bot_incoming)]
+    return [
+        (ctx.user_client, on_user_incoming),
+        (ctx.bot_client, on_bot_incoming),
+        (ctx.bot_client, on_bot_edited),
+        (ctx.user_client, on_user_edited),
+        (ctx.bot_client, on_bot_deleted),
+        (ctx.user_client, on_user_deleted),
+        (ctx.user_client, on_user_read),
+        (ctx.user_client, on_user_reaction),
+    ]
 
 
 # ---------- 版本自查(2026-12-01):启动时查一次,之后每 6 小时查一次 GitHub 最新提交 ----------
@@ -357,6 +402,378 @@ async def _forward_spam(sender, message_id, topic_id):
     )
 
 
+# ---------- 编辑/删除/已读/表情双向同步(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
+# 只有本次启动后发出的消息才有映射(映射存在 state 里,重部署/删 state 后丢失),
+# 旧消息编辑/删除了同步不了。映射只保留最近 2000 对。
+SYNC_MAP_MAX_PAIRS = 2000
+_sync_index = {}  # dm_msg_id -> {user_id,...}:私聊删除事件不带 chat,靠它定位是哪个人的私聊
+# 贴表情同步用:本账号在每条消息上贴了什么,用来从聚合计数里减掉自己的,
+# 剩下的就是对方贴的。只放内存,不持久化。key (side, msg_id),side "t"=话题
+# "d"=私聊;value set of ("e", emoticon) | ("c", document_id)。
+reaction_mine = {}
+
+
+def is_replay(message):
+    """重放的旧消息(早于启动前 30 分钟):重启后 session 追赶离线消息会重放,
+    跳过它,防止旧编辑被重复同步。"""
+    date = getattr(message, "date", None)
+    if date is None:
+        return False
+    try:
+        return date.timestamp() < C.start_ts - 1800
+    except Exception:
+        return False
+
+
+def _remember_sync_pair(topic_msg_id, user_id, dm_msg_id, direction):
+    """记一对中继消息的映射。direction "out":话题里用户打的字 -> 发给对方的私聊消息;
+    direction "in":对方私聊原消息 -> 话题里的副本。"""
+    C.sync_map[str(topic_msg_id)] = [direction, int(user_id), int(dm_msg_id)]
+    if direction == "in":
+        C.sync_rev[f"{user_id}:{dm_msg_id}"] = int(topic_msg_id)
+    _sync_index.setdefault(int(dm_msg_id), set()).add(int(user_id))
+    if len(C.sync_map) > SYNC_MAP_MAX_PAIRS:
+        for k in list(C.sync_map)[:500]:
+            _forget_sync_pair(topic_msg_id=int(k), save=False)
+    C.save_json(C.STATE_PATH, C.state)
+
+
+def _forget_sync_pair(topic_msg_id=None, user_id=None, dm_msg_id=None, save=True):
+    """删一对映射(同步删除后清理,避免下次再查到已删的消息)。"""
+    if topic_msg_id is not None:
+        pair = C.sync_map.pop(str(topic_msg_id), None)
+        if pair:
+            _u, _d = pair[1], pair[2]
+            if pair[0] == "in":
+                C.sync_rev.pop(f"{_u}:{_d}", None)
+            s = _sync_index.get(_d)
+            if s:
+                s.discard(_u)
+                if not s:
+                    _sync_index.pop(_d, None)
+    elif user_id is not None and dm_msg_id is not None:
+        tid = C.sync_rev.pop(f"{user_id}:{dm_msg_id}", None)
+        if tid is not None:
+            C.sync_map.pop(str(tid), None)
+        s = _sync_index.get(int(dm_msg_id))
+        if s:
+            s.discard(int(user_id))
+            if not s:
+                _sync_index.pop(int(dm_msg_id), None)
+    if save:
+        C.save_json(C.STATE_PATH, C.state)
+
+
+def _topic_user(topic_id):
+    """话题 ID 反查用户 ID(编辑/删除同步要知道往哪个私聊发)。"""
+    for uid, tid in C.topics.items():
+        if int(tid) == int(topic_id):
+            return int(uid)
+    return None
+
+
+async def _mark_dm_read(user_id, dm_id):
+    """对方私聊消息已进话题,标为已读:对方那边那条消息的勾变双勾。
+    失败只记日志,不影响中继。"""
+    try:
+        await C.user_client.send_read_acknowledge(user_id, max_id=int(dm_id))
+    except Exception as e:
+        C.log(f"标已读失败 user={user_id} dm={dm_id}: {e!r}")
+
+
+async def _mark_topic_read(user_id, topic_id, max_topic_msg_id):
+    """对方已读私聊 -> 把话题里对应的消息标为已读:你的话题消息变双勾。
+    先按话题标已读(messages.readDiscussion,话题是 thread,msg_id=话题号);
+    服务器不接受时退回整群标已读(channels.readHistory)。"""
+    try:
+        await C.user_client(ReadDiscussionRequest(
+            peer=C.GROUP_ID, msg_id=int(topic_id), read_max_id=int(max_topic_msg_id)))
+    except Exception:
+        try:
+            await C.user_client.send_read_acknowledge(C.GROUP_ID, max_id=int(max_topic_msg_id))
+        except Exception as e2:
+            C.log(f"已读同步失败 user={user_id} topic={topic_id}: {e2!r}")
+
+
+def _reaction_key(reaction):
+    """把一个 Reaction 对象转成可比较的 key;付费星星等不同步,返回 None。"""
+    if reaction is None:
+        return None
+    cls = reaction.__class__.__name__
+    if cls == "ReactionEmoji":
+        return ("e", reaction.emoticon)
+    if cls == "ReactionCustomEmoji":
+        return ("c", int(reaction.document_id))
+    return None  # ReactionPaid / ReactionEmpty 等不同步
+
+
+def _reaction_keys_from_results(results):
+    keys = set()
+    for rc in results or []:
+        if getattr(rc, "count", 0) > 0:
+            k = _reaction_key(getattr(rc, "reaction", None))
+            if k:
+                keys.add(k)
+    return keys
+
+
+def _reactions_to_tl(keys):
+    out = []
+    for k in sorted(keys, key=lambda x: (x[0], str(x[1]))):
+        if k[0] == "e":
+            out.append(ReactionEmoji(emoticon=k[1]))
+        elif k[0] == "c":
+            out.append(ReactionCustomEmoji(document_id=int(k[1])))
+    return out
+
+
+async def _apply_reaction(peer, msg_id, keys, side):
+    """把本账号在 (peer, msg_id) 上的贴表情设成 keys(空集=全部取消)。
+    先乐观更新 reaction_mine 防自己触发的更新回环,失败再还原。"""
+    old = reaction_mine.get((side, int(msg_id)), set())
+    reaction_mine[(side, int(msg_id))] = set(keys)
+    try:
+        if keys:
+            await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=_reactions_to_tl(keys)))
+        else:
+            await C.user_client(SendReactionRequest(peer=peer, msg_id=int(msg_id), reaction=None))
+    except Exception as e:
+        reaction_mine[(side, int(msg_id))] = old
+        C.log(f"反应同步失败 {side} msg={msg_id}: {e!r}")
+
+
+async def on_bot_edited(event):
+    """机器人侧看到用户在话题里编辑了自己发过的消息 -> 同步编辑对方私聊里的对应消息。
+    只注册在 bot 侧(userbot 侧也会收到同一条编辑,注册两边会重复执行)。"""
+    msg = event.message
+    if event.chat_id != C.GROUP_ID:
+        return
+    sender = await event.get_sender()
+    if sender is None or sender.id != C.ME_ID:
+        return  # 只处理用户自己的编辑(bot 自己的/别人的不动)
+    if is_replay(msg):
+        return
+    rt = getattr(msg, "reply_to", None)
+    topic_id = getattr(rt, "reply_to_top_id", None) if rt else None
+    if not topic_id:
+        topic_id = (getattr(msg, "reply_to_msg_id", None)
+                    if getattr(rt, "forum_topic", False) else None)
+    if not topic_id:
+        return
+    if msg.id in C.skip_bot_relay:
+        return  # 服务自己发进话题的消息不参与同步
+    pair = C.sync_map.get(str(msg.id))
+    if not pair or pair[0] != "out":
+        return  # 没映射(启动前发的),或对方发来的副本(不替对方改他原消息)
+    user_id = _topic_user(topic_id)
+    if user_id is None or pair[1] != user_id:
+        return
+    dm_id = pair[2]
+    try:
+        new_text = getattr(msg, "text", None) or ""
+        media = getattr(msg, "media", None)
+        if isinstance(media, MessageMediaWebPage):
+            media = None
+        if media:
+            if not new_text:
+                return  # 媒体消息只改了图/清了说明,没法同步
+            await C.user_client.edit_message(user_id, dm_id, text=new_text)
+        elif new_text:
+            try:
+                await C.user_client.edit_message(
+                    user_id, dm_id, text=new_text,
+                    formatting_entities=getattr(msg, "entities", None) or None,
+                )
+            except Exception:
+                await C.user_client.edit_message(user_id, dm_id, text=new_text)
+        else:
+            return
+        C.log(f"编辑已同步 topic={topic_id} msg={msg.id} -> user={user_id} dm={dm_id}")
+    except Exception as e:
+        C.log(f"编辑同步失败 topic={topic_id} msg={msg.id}: {e!r}")
+
+
+async def on_user_edited(event):
+    """对方在私聊里编辑了消息 -> 同步编辑话题里的对应副本(机器人发的,用 bot 改)。"""
+    if not event.is_private:
+        return
+    sender = await event.get_sender()
+    if sender is None or getattr(sender, "bot", False):
+        return
+    if is_replay(event.message):
+        return
+    topic_msg_id = C.sync_rev.get(f"{sender.id}:{event.message.id}")
+    if not topic_msg_id:
+        return
+    try:
+        new_text = getattr(event.message, "text", None) or ""
+        media = getattr(event.message, "media", None)
+        if isinstance(media, MessageMediaWebPage):
+            media = None
+        if media and not new_text:
+            return
+        if not new_text and not media:
+            return
+        if media:
+            await C.bot_client.edit_message(
+                C.GROUP_ID, topic_msg_id, text=new_text)
+        else:
+            try:
+                await C.bot_client.edit_message(
+                    C.GROUP_ID, topic_msg_id, text=new_text,
+                    formatting_entities=getattr(event.message, "entities", None) or None,
+                )
+            except Exception:
+                await C.bot_client.edit_message(
+                    C.GROUP_ID, topic_msg_id, text=new_text)
+        C.log(f"对方编辑已同步 user={sender.id} dm={event.message.id} -> topic msg={topic_msg_id}")
+    except Exception as e:
+        C.log(f"对方编辑同步失败 user={sender.id} dm={event.message.id}: {e!r}")
+
+
+async def on_bot_deleted(event):
+    """群里删除同步:只注册在 bot 侧(userbot 侧也会收到同一条删除,注册两边会重复执行)。
+    用户删自己发的消息 -> 删对方私聊里的对应消息;
+    删的是对方发来的副本时只清映射,不删对方原消息。"""
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id != C.GROUP_ID:
+        return
+    deleted = list(getattr(event, "deleted_ids", []) or [])
+    if not deleted:
+        return
+    changed = False
+    for mid in deleted:
+        pair = C.sync_map.get(str(mid))
+        if not pair:
+            continue
+        if pair[0] == "out":
+            try:
+                await C.user_client.delete_messages(pair[1], pair[2])
+                C.log(f"删除已同步 topic msg={mid} -> user={pair[1]} dm={pair[2]}")
+            except Exception as e:
+                C.log(f"删除同步失败 topic msg={mid}: {e!r}")
+        # "in" 的只清映射,不删对方原消息
+        _forget_sync_pair(topic_msg_id=mid, save=False)
+        changed = True
+    if changed:
+        C.save_json(C.STATE_PATH, C.state)
+
+
+async def on_user_deleted(event):
+    """私聊删除同步:只注册在 userbot 侧(bot 不在私聊里)。
+    对方删自己的消息 -> 删话题里的对应副本;
+    对方删的是我发给他的消息时,话题里那条留着(自己的发送记录不替对方擦)。
+    群里的删除事件 userbot 侧也会收到,这里直接忽略(归 bot 侧处理)。
+    私聊删除事件不带 chat 信息,靠映射反查:一个私聊消息号同时对应多个人时无法定位,直接跳过。"""
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is not None:
+        return
+    deleted = list(getattr(event, "deleted_ids", []) or [])
+    if not deleted:
+        return
+    changed = False
+    for mid in deleted:
+        users = _sync_index.get(int(mid), set())
+        if len(users) != 1:
+            if len(users) > 1:
+                C.log(f"私聊删除无法定位:消息号 {mid} 同时对应 {len(users)} 个人,跳过")
+            continue
+        user_id = next(iter(users))
+        topic_msg_id = C.sync_rev.get(f"{user_id}:{mid}")
+        if not topic_msg_id:
+            continue  # 对方删的是我发给他的消息,话题里那条留着不动
+        try:
+            await C.user_client.delete_messages(C.GROUP_ID, topic_msg_id)
+            C.log(f"对方删除已同步 user={user_id} dm={mid} -> topic msg={topic_msg_id}")
+        except Exception as e:
+            C.log(f"对方删除同步失败 user={user_id} dm={mid}: {e!r}")
+        _forget_sync_pair(user_id=user_id, dm_msg_id=mid, save=False)
+        changed = True
+    if changed:
+        C.save_json(C.STATE_PATH, C.state)
+
+
+async def on_user_read(event):
+    """对方已读私聊 -> 把话题里对应的消息标为已读,你的话题消息变双勾。
+    只注册在 userbot 侧(私聊是 userbot 的会话)。只处理私聊;群里的已读事件不处理。
+    靠映射找已读到的最远一条话题消息,按话题标已读(见 _mark_topic_read)。
+    只有本次启动后发出的消息才有映射,旧消息已读了也同步不了。"""
+    if getattr(event, "contents", False):
+        return  # 内容已读(语音播放等),不是消息已读
+    if not event.is_private:
+        return
+    user_id = event.chat_id
+    if not user_id or user_id == C.ME_ID:
+        return
+    max_dm = event.max_id
+    if not max_dm:
+        return
+    topic_id = C.topics.get(str(user_id))
+    if not topic_id:
+        return
+    max_topic = 0
+    for tmid, pair in list(C.sync_map.items()):
+        if pair[0] == "out" and pair[1] == user_id and pair[2] <= max_dm:
+            max_topic = max(max_topic, int(tmid))
+    if not max_topic:
+        return
+    await _mark_topic_read(user_id, topic_id, max_topic)
+
+
+async def on_user_reaction(event):
+    """贴表情同步:双击消息贴的表情(❤️👍等)在话题和私聊之间双向同步。
+    Telethon 没有现成的反应事件,用 Raw 接 UpdateMessageReactions。
+    更新给的是聚合计数,先减掉本账号自己贴过的(reaction_mine),剩下的就是
+    对方贴的,再原样贴到对面;两边最终收敛成所有表情的并集,删除同理。
+    只注册在 userbot 侧(userbot 同时在群和私聊里)。只有本次启动后发出
+    的消息才有映射,旧消息贴表情同步不了。"""
+    update = event
+    if not isinstance(update, UpdateMessageReactions):
+        return
+    peer = update.peer
+    msg_id = int(update.msg_id)
+    results = update.reactions.results if getattr(update, "reactions", None) else []
+    agg = _reaction_keys_from_results(results)
+    # 话题里的反应 -> 同步到私聊
+    if isinstance(peer, PeerChannel):
+        group_channel_id = abs(C.GROUP_ID) - 1000000000000 if C.GROUP_ID and C.GROUP_ID < -1000000000000 else None
+        if group_channel_id is None or int(peer.channel_id) != group_channel_id:
+            return
+        top_msg_id = getattr(update, "top_msg_id", None)
+        if not top_msg_id:
+            return  # 不在话题里(主群),没有映射
+        pair = C.sync_map.get(str(msg_id))
+        if not pair:
+            return
+        user_id, dm_msg_id = int(pair[1]), int(pair[2])
+        mine = reaction_mine.get(("t", msg_id), set())
+        other = agg - mine  # 你贴的
+        target = reaction_mine.get(("d", dm_msg_id), set())
+        if other == target:
+            return  # 已同步,无变化(也是防回环)
+        await _apply_reaction(user_id, dm_msg_id, other, "d")
+        return
+    # 私聊里的反应 -> 同步到话题
+    if isinstance(peer, PeerUser):
+        user_id = int(peer.user_id)
+        if not user_id or user_id == C.ME_ID:
+            return
+        topic_msg_id = None
+        for tmid, pair in list(C.sync_map.items()):
+            if int(pair[1]) == user_id and int(pair[2]) == msg_id:
+                topic_msg_id = int(tmid)
+                break
+        if not topic_msg_id:
+            return
+        mine = reaction_mine.get(("d", msg_id), set())
+        other = agg - mine  # 陌生人贴的
+        target = reaction_mine.get(("t", topic_msg_id), set())
+        if other == target:
+            return
+        await _apply_reaction(C.GROUP_ID, topic_msg_id, other, "t")
+        return
+
+
 # ---------- 陌生人私聊 -> 话题(机器人发) ----------
 
 async def post_inbound(sender, msg, topic_id):
@@ -434,6 +851,8 @@ async def post_inbound(sender, msg, topic_id):
         C.fwd_map[str(sent.id)] = msg.id
         _cap(C.fwd_map)
         C.save_json(C.STATE_PATH, C.state)
+        _remember_sync_pair(sent.id, sender.id, msg.id, "in")
+        await _mark_dm_read(sender.id, msg.id)
     C.dedup_log(f"转发私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")
 
@@ -509,6 +928,7 @@ async def send_outbound(msg, user_id, topic_id):
         C.sent_map[str(sent_dm.id)] = msg.id
         _cap(C.sent_map)
         C.save_json(C.STATE_PATH, C.state)
+        _remember_sync_pair(msg.id, user_id, sent_dm.id, "out")
     C.log(f"回复已发出 topic={topic_id} -> user={user_id}")
 
 
