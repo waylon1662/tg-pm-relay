@@ -545,6 +545,34 @@ async def _forward_spam(sender, message_id, topic_id):
     )
 
 
+_LINK_RE = re.compile(r"(https?://|t\.me/|www\.)", re.IGNORECASE)
+
+
+def _behavior_score(msg):
+    """行为信号打分(只对新陌生人首条消息):首条带链接/转发/媒体带链接等。
+    与文字分叠加,配合隔离复查使用(误杀可放行,所以可以加严)。"""
+    score = 0
+    reasons = []
+    text = message_text(msg) or ""
+    has_link = bool(_LINK_RE.search(text))
+    media = getattr(msg, "media", None)
+    if isinstance(media, MessageMediaWebPage):
+        media = None
+    if has_link:
+        score += 2
+        reasons.append("首条带链接")
+    if getattr(msg, "fwd_from", None) is not None:
+        score += 2
+        reasons.append("首条是转发消息")
+    if media is not None and has_link:
+        score += 1
+        reasons.append("媒体带链接")
+    elif media is not None and not text.strip():
+        score += 1
+        reasons.append("首条纯媒体")
+    return score, reasons
+
+
 # ---------- 广告隔离复查(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
 # 命中广告阈值的私聊进隔离复查话题,不自动拉黑,等复查:
 # /block <ID> 拉黑、/release <ID> 放行、/report <ID> 举报并拉黑。
@@ -1654,9 +1682,14 @@ async def on_user_incoming(event):
         return
     key = str(sender.id)
     # 广告隔离复查:联系人/已有话题免检;已被隔离的发信人直接进隔离复查。
+    # 新陌生人首条消息再叠加行为信号分(带链接/转发/媒体带链接)。
     if not is_contact and key not in C.topics:
         score, reasons = ad_score(message_text(event.message))
-        if key in C.quarantined or C.is_spam(message_text(event.message)) or _emoji_ad(event.message):
+        if key not in C.quarantined:
+            bscore, breasons = _behavior_score(event.message)
+            score += bscore
+            reasons += breasons
+        if key in C.quarantined or score >= 3 or C.is_spam(message_text(event.message)) or _emoji_ad(event.message):
             if await quarantine_message(sender, event.message, score, reasons):
                 return
             # 隔离失败(比如话题创建失败)时按正常流程转发,不丢消息。
