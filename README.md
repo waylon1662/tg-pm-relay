@@ -83,6 +83,23 @@
 
 重启后 Telegram 重放的旧消息（早于启动前 30 分钟）会被跳过，不会把旧回复重复发给对方。断线期间漏掉的消息用 `check_missed.py` 补查（先停服务再跑，或 `--dry-run` 只读预演）。
 
+## 运维脚本（scripts/）
+
+三个通用小脚本，本地或远程（ssh）都能跑，输出和退出码都适合挂 cron、systemd timer 或任何 AI 助手的轮询钩子——平时脚本自己跑，出事了再通知人，不用让 AI 一直盯着：
+
+- `scripts/backup.sh`：备份 `state3.json` + 两个 session（保留最近 7 份）。退出码 0 成功、非 0 失败。
+- `scripts/health_check.sh`：查 relay 服务是否在运行。退出码 0 在运行、1 不在运行、2 检查失败。
+- `scripts/quarantine_check.sh`：查隔离名单还有没有人等复查。退出码 0 无人、2 有人（输出名单）、1 检查失败。
+
+每个脚本头部有完整用法和环境变量说明（远程模式填 `REMOTE=user@host` 等）。示例：
+
+```bash
+# 每天备份
+0 4 * * * /path/to/tg-pm-relay/scripts/backup.sh
+# 每 5 分钟巡检,挂了才发通知(把 notify 换成你自己的通知命令)
+*/5 * * * * /path/to/tg-pm-relay/scripts/health_check.sh || notify "relay 挂了"
+```
+
 ## 热重载
 
 转发/过滤/命令逻辑都在 `relay_logic.py`，过滤词表在 `spam_filter.py`。核心 `relay3.py` 只管连接和状态。改这两个文件保存后约 5 秒自动重载，连接不断；新代码有语法错误时自动保留旧逻辑并在日志里报错。改核心文件本身仍需重启进程。
