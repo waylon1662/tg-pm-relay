@@ -12,7 +12,7 @@ import time
 
 from telethon import Button, events
 from telethon.tl.functions.bots import SetBotCommandsRequest
-from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
+from telethon.tl.functions.contacts import BlockRequest, GetBlockedRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import (
     CreateForumTopicRequest,
@@ -1652,15 +1652,52 @@ async def on_user_outgoing(event):
 
 
 async def handle_topics_command(topic_id):
-    """/topics:列出所有话题(昵称+@用户名+ID+直达链接),人多时找话题不用翻。"""
-    if not C.topics:
+    """/topics:只列群里现有的话题(昵称+@用户名+ID+直达链接),人多时找话题不用翻。
+    已删话题的旧映射、已拉黑的人都不列(2026-12-02)。"""
+    # 群里实际存在的话题
+    existing = set()
+    try:
+        offset_date = None
+        offset_id = 0
+        offset_topic = 0
+        while True:
+            res = await C.user_client(GetForumTopicsRequest(
+                peer=C.GROUP_ID, offset_date=offset_date,
+                offset_id=offset_id, offset_topic=offset_topic, limit=100))
+            batch = getattr(res, "topics", []) or []
+            if not batch:
+                break
+            for t in batch:
+                existing.add(t.id)
+            if len(batch) < 100:
+                break
+            last = batch[-1]
+            offset_date = getattr(last, "date", None)
+            offset_id = getattr(last, "id", 0)
+            offset_topic = getattr(last, "id", 0)
+    except Exception:
+        existing = None  # 取不到时退回只按映射列
+    # 官方黑名单(有些人是直接 BlockRequest 拉黑的,state 里没记)
+    official_blocked = set()
+    try:
+        blk = await C.user_client(GetBlockedRequest(offset=0, limit=100))
+        for b in getattr(blk, "blocked", []):
+            pid = getattr(b.peer_id, "user_id", None)
+            if pid:
+                official_blocked.add(str(pid))
+    except Exception:
+        pass
+    blocked = C.state.get("blocked", {})
+    items = [
+        (uid, tid) for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1]))
+        if uid not in blocked and uid not in official_blocked
+        and (existing is None or int(tid) in existing)
+    ]
+    if not items:
         await _topic_note("还没有任何话题", topic_id)
         return
-    lines = [f"📋 共 {len(C.topics)} 个话题:"]
-    blocked = C.state.get("blocked", {})
-    for uid, tid in sorted(C.topics.items(), key=lambda kv: int(kv[1])):
-        if uid in blocked:
-            continue  # 已拉黑的不列(2026-12-02)
+    lines = [f"📋 共 {len(items)} 个话题:"]
+    for uid, tid in items:
         name = C.titles.get(uid)
         username = None
         try:
