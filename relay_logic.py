@@ -11,6 +11,7 @@ import re
 import time
 
 from telethon import Button, events
+from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.contacts import BlockRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
 from telethon.tl.functions.messages import (
@@ -28,6 +29,8 @@ from telethon.tl.types import (
     PeerChannel,
     PeerUser,
     ReactionCustomEmoji,
+    BotCommand,
+    BotCommandScopeDefault,
     ReactionEmoji,
     UpdateMessageReactions,
     User,
@@ -78,6 +81,7 @@ def register(ctx):
     if old_task is not None:
         old_task.cancel()
     ctx._update_task = asyncio.create_task(_update_loop())
+    asyncio.create_task(_set_bot_commands())
     # 启动时一次性任务(话题对账):热重载时不再重复跑。
     if not getattr(ctx, "_startup_done", False):
         ctx._startup_done = True
@@ -161,6 +165,30 @@ async def _update_loop():
     while True:
         await check_update()
         await asyncio.sleep(6 * 3600)
+
+
+BOT_COMMANDS = [
+    ("dm", "主动私聊陌生人:/dm @用户名 [消息]"),
+    ("block", "拉黑当前话题的对方"),
+    ("unblock", "解除拉黑:/unblock [ID]"),
+    ("blocklist", "查看拉黑名单"),
+    ("report", "举报并拉黑当前话题的对方"),
+    ("release", "放行被隔离的人:/release <ID>(隔离话题里用)"),
+    ("reload", "热重载逻辑层"),
+]
+
+
+async def _set_bot_commands():
+    """给机器人设命令菜单:聊天框打 / 自动跳出命令列表供点选(带说明)。"""
+    try:
+        await C.bot_client(SetBotCommandsRequest(
+            scope=BotCommandScopeDefault(),
+            lang_code="",
+            commands=[BotCommand(command=c, description=d) for c, d in BOT_COMMANDS],
+        ))
+        C.log("机器人命令菜单已设置")
+    except Exception as e:
+        C.log(f"设置机器人命令菜单失败: {e!r}")
 
 
 def _cfg(key, default=None):
@@ -1236,7 +1264,7 @@ async def handle_dm_command(msg, text, from_topic_id):
             sent_note = await C.bot_client.send_message(C.GROUP_ID, t)
         asyncio.create_task(_delete_later(C.bot_client, [sent_note.id], 10))
 
-    rest = text[3:].strip()
+    rest = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
     if not rest:
         await note("用法:/dm @用户名 你想说的话(只发 /dm @用户名 则先建话题)")
         return
@@ -1666,7 +1694,8 @@ async def on_bot_incoming(event):
     if not topic_id:
         topic_id = 1  # General 话题的消息没有 reply_to 头,按话题 1 处理(仅 /dm、/reload 命令)
     text0 = (msg.text or "").strip()
-    if text0.lower() == "/dm" or text0.lower().startswith("/dm "):
+    first_cmd = text0.split(None, 1)[0].split("@")[0].lower() if text0 else ""
+    if first_cmd == "/dm":
         if not getattr(C, "dm_enabled", True):
             try:
                 note = await C.bot_client.send_message(
@@ -1680,7 +1709,7 @@ async def on_bot_incoming(event):
         asyncio.create_task(_delete_later(C.user_client, [msg.id], 1))
         await handle_dm_command(msg, text0, int(topic_id))
         return
-    if text0.lower() == "/reload":
+    if first_cmd == "/reload":
         ok, info = await C.request_reload()
         await C.bot_client.send_message(
             C.GROUP_ID,
@@ -1707,9 +1736,9 @@ async def on_bot_incoming(event):
     # 隔离复查话题里的带 ID 命令:/block <id> /unblock <id> /release <id> /report <id>
     if int(topic_id) == C.state.get("spam_topic"):
         parts0 = text0.split()
-        if len(parts0) == 2 and parts0[0].lower() in ("/block", "/unblock", "/release", "/report") \
+        if len(parts0) == 2 and parts0[0].split("@")[0].lower() in ("/block", "/unblock", "/release", "/report") \
                 and parts0[1].isdigit():
-            await quarantine_command(int(topic_id), int(parts0[1]), parts0[0].lower())
+            await quarantine_command(int(topic_id), int(parts0[1]), parts0[0].split("@")[0].lower())
             return
     user_id = None
     for uid, tid in C.topics.items():
