@@ -6,7 +6,10 @@
 """
 
 import asyncio
+import json
 import random
+import urllib.parse
+import urllib.request
 import re
 import time
 
@@ -387,6 +390,37 @@ def resolve_quote_dm(topic_msg_id):
     return None
 
 
+async def _delete_topic(topic_id):
+    """用 Bot API deleteForumTopic 真删话题(Telethon 无此接口,2026-12-02 实测可用)。"""
+    def _call():
+        data = urllib.parse.urlencode(
+            {"chat_id": C.GROUP_ID, "message_thread_id": int(topic_id)}).encode()
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{C.BOT_TOKEN}/deleteForumTopic", data=data)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read().decode())
+
+    try:
+        res = await asyncio.to_thread(_call)
+        ok = bool(res.get("ok"))
+        C.log(f"删除话题 topic={topic_id} ok={ok} {res.get('description', '')}")
+        return ok
+    except Exception as e:
+        C.log(f"删除话题失败 topic={topic_id}: {e!r}")
+        return False
+
+
+async def _block_cleanup(user_id):
+    """拉黑后同步清理:删话题映射并真删话题(2026-12-02)。"""
+    key = str(user_id)
+    tid = C.topics.pop(key, None)
+    C.titles.pop(key, None)
+    C.save_json(C.STATE_PATH, C.state)
+    if tid:
+        await _delete_topic(tid)
+    return tid
+
+
 async def block_user(user_id):
     try:
         peer = await C.user_client.get_input_entity(user_id)
@@ -641,6 +675,7 @@ async def quarantine_command(topic_id, target_id, cmd):
         C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         await block_user(target_id)
+        await _block_cleanup(target_id)
         await note(f"🚫 已拉黑 {name}(ID {target_id}),之后的消息不再转发")
         C.log(f"隔离话题拉黑 user={target_id}")
     elif cmd == "/unblock":
@@ -652,22 +687,6 @@ async def quarantine_command(topic_id, target_id, cmd):
             C.log(f"隔离话题解除拉黑 user={target_id}")
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
-    elif cmd == "/report":
-        name = key
-        try:
-            entity = await C.user_client.get_entity(user_id)
-            if entity is not None:
-                name = display_name(entity)
-        except Exception:
-            pass
-        if name == key:
-            name = (C.blocked.get(key) or {}).get("name") or key
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.quarantined.pop(key, None)
-        C.save_json(C.STATE_PATH, C.state)
-        await block_user(user_id)
-        await note(f"🚫 已举报并拉黑 {name}(ID {user_id})")
-        C.log(f"话题举报 user={user_id}")
     elif cmd == "/release":
         if key not in C.quarantined:
             await note("ℹ️ 这个人不在隔离名单里")
@@ -710,6 +729,7 @@ async def quarantine_command(topic_id, target_id, cmd):
         C.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         await block_user(target_id)
+        await _block_cleanup(target_id)
         await note(f"🚫 已举报并拉黑 {name}(ID {target_id})")
         C.log(f"隔离话题举报 user={target_id}")
 
@@ -1432,12 +1452,32 @@ async def execute_command(cmd, arg, user_id, topic_id):
         C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
         C.save_json(C.STATE_PATH, C.state)
         await block_user(user_id)
-        await note(
-            f"🚫 已拉黑 {name}(ID {user_id})\n"
+        await _block_cleanup(user_id)
+        await C.bot_client.send_message(
+            C.GROUP_ID,
+            f"🚫 已拉黑 {name}(ID {user_id}),话题已删除\n"
             "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
-            "解除:在这个话题发 /unblock"
+            f"解除:在任意话题发 /unblock {user_id}",
         )
         C.log(f"拉黑 user={user_id}")
+    elif cmd == "/report":
+        name = key
+        try:
+            entity = await C.user_client.get_entity(user_id)
+            if entity is not None:
+                name = display_name(entity)
+        except Exception:
+            pass
+        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+        C.save_json(C.STATE_PATH, C.state)
+        await block_user(user_id)
+        await _block_cleanup(user_id)
+        await C.bot_client.send_message(
+            C.GROUP_ID,
+            f"🚫 已举报并拉黑 {name}(ID {user_id}),话题已删除\n"
+            f"解除:在任意话题发 /unblock {user_id}",
+        )
+        C.log(f"举报拉黑 user={user_id}")
     elif cmd == "/unblock":
         if key in C.blocked:
             info = C.blocked.pop(key)
