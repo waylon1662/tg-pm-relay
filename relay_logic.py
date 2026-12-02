@@ -69,6 +69,8 @@ def register(ctx):
         C.quarantined = C.state.setdefault("quarantined", {})
     C.siy_enabled = _cfg("siy_enabled", True) is not False
     C.dm_enabled = _cfg("dm_enabled", True) is not False
+    # 转发后是否立刻把私聊标已读(对方立刻看到双勾)。默认关:不暴露已读状态。
+    C.mark_read_on_forward = _cfg("mark_read_on_forward", False) is True
     ctx.user_client.add_event_handler(on_user_incoming, events.NewMessage(incoming=True))
     ctx.user_client.add_event_handler(on_user_outgoing, events.NewMessage(outgoing=True))
     ctx.bot_client.add_event_handler(on_bot_incoming, events.NewMessage(incoming=True))
@@ -1298,7 +1300,8 @@ async def post_inbound(sender, msg, topic_id):
         _cap(C.fwd_map)
         C.save_json(C.STATE_PATH, C.state)
         _remember_sync_pair(sent.id, sender.id, msg.id, "in")
-        await _mark_dm_read(sender.id, msg.id)
+        if getattr(C, "mark_read_on_forward", False):
+            await _mark_dm_read(sender.id, msg.id)
     C.dedup_log(f"转发私聊 user={sender.id} -> topic={topic_id} msg={msg.id}")
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")
 
