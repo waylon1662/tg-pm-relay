@@ -14,6 +14,7 @@ import re
 import time
 
 from telethon import Button, events
+from telethon.tl.functions.account import UpdateNotifySettingsRequest
 from telethon.tl.functions.bots import SetBotCommandsRequest
 from telethon.tl.functions.contacts import BlockRequest, GetBlockedRequest, SearchRequest, UnblockRequest
 from telethon.tl.functions.folders import EditPeerFoldersRequest
@@ -27,6 +28,8 @@ from telethon.tl.functions.messages import (
 )
 from telethon.tl.types import (
     InputFolderPeer,
+    InputNotifyPeer,
+    InputPeerNotifySettings,
     MessageActionTopicCreate,
     MessageMediaWebPage,
     PeerChannel,
@@ -333,8 +336,8 @@ def message_text(msg):
 
 
 def _emoji_ad(msg):
-    """纯自定义表情拼字的 ToDo 广告(2026-12-01 漏网:ToDo 标题/条目全是 ✨ 占位
-    + MessageEntityCustomEmoji,真实文案在表情图里,文本过滤看不见)。
+    """纯自定义表情拼字的 ToDo 广告(2026-12-01 漏网:Vikram Ray 的 ToDo 标题/条目
+    全是 ✨ 占位 + MessageEntityCustomEmoji,真实文案在表情图里,文本过滤看不见)。
     判定:ToDo 且自定义表情实体 >=8 个,且去掉 ✨/空白后没有真实文字。"""
     try:
         todo = getattr(getattr(msg, "media", None), "todo", None)
@@ -487,6 +490,10 @@ async def maybe_archive(user):
         return
     try:
         peer = await C.user_client.get_input_entity(user)
+    except Exception as e:
+        C.log(f"自动归档失败 user={user.id}: {e!r}")
+        return
+    try:
         await C.user_client(
             EditPeerFoldersRequest(
                 folder_peers=[InputFolderPeer(peer=peer, folder_id=1)]
@@ -495,6 +502,17 @@ async def maybe_archive(user):
         C.log(f"已自动归档非联系人私聊 user={user.id}")
     except Exception as e:
         C.log(f"自动归档失败 user={user.id}: {e!r}")
+    # 归档后顺手静音(2026-12-02 Nolan 要求):归档聊天不再弹通知
+    try:
+        await C.user_client(
+            UpdateNotifySettingsRequest(
+                peer=InputNotifyPeer(peer=peer),
+                settings=InputPeerNotifySettings(mute_until=2**31 - 1),
+            )
+        )
+        C.log(f"已静音归档私聊 user={user.id}")
+    except Exception as e:
+        C.log(f"静音失败 user={user.id}: {e!r}")
 
 
 async def _topic_alive(topic_id):
@@ -1285,7 +1303,7 @@ async def post_inbound(sender, msg, topic_id):
     C.log(f"已发话题 user={sender.id} topic={topic_id} msg={msg.id}")
 
 
-# ---------- 话题回复 -> 对方(userbot 发) ----------
+# ---------- Nolan 话题回复 -> 对方(userbot 发) ----------
 
 async def send_outbound(msg, user_id, topic_id):
     quote_dm = resolve_quote_dm(msg.reply_to_msg_id) if msg.reply_to_msg_id else None
@@ -1305,7 +1323,7 @@ async def send_outbound(msg, user_id, topic_id):
             sent_dm = await C.user_client.send_message(user_id, text)
     else:
         # 媒体:userbot 直接从话题取原图重发给对方,不经机器人私聊中转(2026-11-26);
-        # 取不到时回退旧中转(机器人转发给你的账号 -> userbot 重发 -> 删中转消息)
+        # 取不到时回退旧中转(机器人转发给 Nolan 账号 -> userbot 重发 -> 删中转消息)
         async with C.outbound_lock:
             src = None
             try:
@@ -1783,7 +1801,7 @@ async def on_user_incoming(event):
     if sender is None:
         return
     if sender.id == C.BOT_ID:
-        # 机器人转发来的媒体(话题回复的中转)
+        # 机器人转发来的媒体(Nolan 话题回复的中转)
         if getattr(event.message, "fwd_from", None) is not None:
             await C.outbound_q.put(event.message)
         return
