@@ -421,6 +421,31 @@ async def _block_cleanup(user_id):
     return tid
 
 
+async def _do_block(user_id, report=False):
+    """拉黑(或举报+拉黑)并同步删话题,确认发到 General(话题已删)。"""
+    key = str(user_id)
+    name = key
+    try:
+        entity = await C.user_client.get_entity(user_id)
+        if entity is not None:
+            name = display_name(entity)
+    except Exception:
+        pass
+    C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
+    C.save_json(C.STATE_PATH, C.state)
+    await block_user(user_id)
+    await _block_cleanup(user_id)
+    verb = "已举报并拉黑" if report else "已拉黑"
+    await C.bot_client.send_message(
+        C.GROUP_ID,
+        f"🚫 {verb} {name}(ID {user_id}),话题已删除\n"
+        "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
+        f"解除:在任意话题发 /unblock {user_id}",
+    )
+    C.log(f"{verb} user={user_id}")
+    return name
+
+
 async def block_user(user_id):
     try:
         peer = await C.user_client.get_input_entity(user_id)
@@ -549,10 +574,15 @@ async def ensure_topic(user):
             f"👤 {display_name(user)}\n"
             f"用户名:{uname}\n"
             f"ID:{user.id}\n"
-            f"—— 直接在这个话题里打字/发图回复,就会以本号名义发给对方 ——\n"
-            f"拉黑此人:发 /block(解除 /unblock,看名单 /blocklist)"
+            f"—— 直接在这个话题里打字/发图回复,就会以本号名义发给对方 ——"
         )
-        await C.bot_client.send_message(C.GROUP_ID, header, reply_to=topic_id)
+        await C.bot_client.send_message(
+            C.GROUP_ID, header, reply_to=topic_id,
+            buttons=[[
+                Button.inline("🚫 拉黑", f"t:block:{user.id}".encode()),
+                Button.inline("🚫 拉黑+举报", f"t:report:{user.id}".encode()),
+            ]],
+        )
         C.log(f"新建话题 user={user.id} topic={topic_id}")
         await maybe_archive(user)
         return topic_id
@@ -747,9 +777,28 @@ async def on_bot_callback(event):
     except Exception:
         return
     parts = data.split(":")
-    if len(parts) != 3 or parts[0] != "q" or not parts[2].isdigit():
+    if len(parts) != 3 or parts[0] not in ("q", "t") or not parts[2].isdigit():
         return
     action, uid = parts[1], int(parts[2])
+    if parts[0] == "t":
+        # 信息卡按钮:拉黑/拉黑+举报(话题会随之删除)
+        if action not in ("block", "report"):
+            return
+        label = "已拉黑+举报" if action == "report" else "已拉黑"
+        try:
+            await _do_block(uid, report=(action == "report"))
+        except Exception as e:
+            C.log(f"信息卡按钮处理失败 action={action} user={uid}: {e!r}")
+            try:
+                await event.answer(f"处理失败:{e}")
+            except Exception:
+                pass
+            return
+        try:
+            await event.answer(label)
+        except Exception:
+            pass
+        return
     cmd = {"block": "/block", "report": "/report", "release": "/release"}.get(action)
     if not cmd:
         return
@@ -1442,42 +1491,9 @@ async def execute_command(cmd, arg, user_id, topic_id):
         return
     key = str(user_id)
     if cmd == "/block":
-        name = key
-        try:
-            entity = await C.user_client.get_entity(user_id)
-            if entity is not None:
-                name = display_name(entity)
-        except Exception:
-            pass
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.save_json(C.STATE_PATH, C.state)
-        await block_user(user_id)
-        await _block_cleanup(user_id)
-        await C.bot_client.send_message(
-            C.GROUP_ID,
-            f"🚫 已拉黑 {name}(ID {user_id}),话题已删除\n"
-            "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
-            f"解除:在任意话题发 /unblock {user_id}",
-        )
-        C.log(f"拉黑 user={user_id}")
+        await _do_block(user_id)
     elif cmd == "/report":
-        name = key
-        try:
-            entity = await C.user_client.get_entity(user_id)
-            if entity is not None:
-                name = display_name(entity)
-        except Exception:
-            pass
-        C.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        C.save_json(C.STATE_PATH, C.state)
-        await block_user(user_id)
-        await _block_cleanup(user_id)
-        await C.bot_client.send_message(
-            C.GROUP_ID,
-            f"🚫 已举报并拉黑 {name}(ID {user_id}),话题已删除\n"
-            f"解除:在任意话题发 /unblock {user_id}",
-        )
-        C.log(f"举报拉黑 user={user_id}")
+        await _do_block(user_id, report=True)
     elif cmd == "/unblock":
         if key in C.blocked:
             info = C.blocked.pop(key)
