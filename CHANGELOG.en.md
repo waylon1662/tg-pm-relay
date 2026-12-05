@@ -1,0 +1,44 @@
+# Changelog
+
+[简体中文](CHANGELOG.md) | [English](CHANGELOG.en.md)
+
+This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
+
+## v2026.12.05 (2026-12-05)
+
+### New
+
+- **Multi-account support (optional, off by default)**: each account gets its own forum group and the full feature set; non-main accounts' messages are mirrored to the main account's group (topic titles carry the account-nickname prefix; the main account has none), and mirror copies can be replied to directly with three-way sync. Once enabled, everything syncs regardless of online status by default; pausing mirroring based on online status (`presence_pause`) is an optional switch (off by default) — online status is confirmed by polling and inherently lags, and enabling it requires your own accounts to share online status with each other.
+- **Anti-recall (optional, `anti_recall` off by default)**: when on, topic copies are kept when the other party deletes a message — text copies are marked "（对方已撤回）" ("recalled by the other party"), media/captionless messages get a recall notice.
+- **No mirroring for DMs between your own accounts**: DMs between your own accounts only go to the receiving account's own group topic, never mirrored to the main account's group, and are still auto-archived + muted.
+- **Mirror-side reply rework**: replying in a mirror topic in the main account's group now posts directly into the sub-account's own group topic as that sub-account, instead of syncing a bot copy.
+- **Mirror topics auto-mute**: mirror topics are muted before any content is forwarded in, so no notifications pop; optional `mirror_auto_read` (off by default) auto-marks mirror topics read so no unread badge remains.
+- **One-click deploy wizard `install.py`**: an interactive command-line wizard that walks you through entering api_id, the bot token, QR-code login, auto-creating the group, writing config, and setting up the service. The deploy command is now at the top of the README.
+- **README rework**: multi-account off-by-default spelled out, feature intro trimmed, contact info added (Telegram @Waylon_x for bug reports and suggestions).
+
+### Fixed
+
+- **Reaction sync fix**: reaction changes now ride on edit events (the previously listened-for `UpdateMessageReactions` never actually arrives in practice, so it never worked before); reactions from the other party are now applied to copies by the bot (your own reactions are still applied by your account); same-emoji follow-up reactions in topics are now identified by reactor (no longer swallowed when the bot already applied the same emoji); non-Premium accounts are limited to one reaction per message, and over-limit sets degrade to just the first one.
+- **Auto-recreate deleted topics**: after a topic is manually deleted, new messages no longer land in General — the stale mapping is invalidated and the topic is recreated automatically.
+- **Block + Report actually reports**: "Block + Report" now calls the official report API before blocking (previously it only blocked).
+- **Performance + shutdown flush**: state saving is now debounced/batched, the spam filter is precompiled, and the state file is written compactly; pending state is flushed on shutdown.
+
+## v2026.12.02 (2026-12-02)
+
+- **Two-way sync**: edits, deletes, read receipts, and reactions sync between topics and DMs in both directions (only for messages sent after the current startup; for media only captions sync).
+- **Ad quarantine review**: DMs hitting the ad threshold go to a quarantine topic instead of being auto-blocked; the notice carries "Block / Block + Report / Release" buttons for one-tap handling (commands still work).
+- **Behavior-signal scoring**: a new stranger's first message scores +2 for containing a link, +2 for being a forward, +1 more for media with a link, +1 for media only; combined with the text score, ≥3 goes to quarantine.
+- **siy topic opening**: send `siy <name>` in a topic (@username/ID/display name), or reply to someone's message in any group with just `siy`, to only open a topic without sending a message.
+- **Replay protection**: after a restart, old messages from more than 30 minutes before startup are skipped — no duplicate forwards or re-sends.
+- **Startup reconciliation**: with `reconcile_enabled` on, every startup rebuilds topic mappings from the ID in each topic's first info card (add-only, never deletes; mappings recover even if `state3.json` is lost).
+- **Command menu + /topics**: type `/` in the chat box to pick commands (with descriptions); `/topics` lists all topics with direct links.
+- **Ops scripts**: added `scripts/backup.sh`, `scripts/health_check.sh`, `scripts/quarantine_check.sh` (general-purpose versions, local + ssh remote, suited to cron / AI-assistant polling).
+
+Two-way sync, quarantine review, siy, replay protection, and startup reconciliation are ported from @xxzhil's Pm-Relay — thanks to the original author.
+
+## v2026.12.01 (2026-12-01)
+
+- Fix: when creating a topic, the info card wrongly reported people who have a username as "(no username)" (the other party's profile is now refreshed before taking the username for the card).
+- New: version check. At startup and every 6 hours it checks this repo's latest commit and posts a notice in the topic group when a new version is out, so long-running deployments get notified without restarting. To opt out of notices, add `"update_notify": false` to relay.json (log only).
+
+How to update: pull the latest relay_logic.py over your local file (hot reload takes effect automatically, connections stay up).
