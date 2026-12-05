@@ -7,6 +7,7 @@
 [![Last commit](https://img.shields.io/github/last-commit/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/commits)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Telethon 1.46](https://img.shields.io/badge/Telethon-1.46-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [简体中文](README.md) | [English](README.en.md)
 
