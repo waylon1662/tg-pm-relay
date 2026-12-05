@@ -13,7 +13,7 @@
   "reconcile_cleanup": false,
   "update_notify": true,
   "anti_recall": false,
-  "presence_pause": true,
+  "presence_pause": false,
   "mirror_auto_read": false,
   "accounts": [
     {
