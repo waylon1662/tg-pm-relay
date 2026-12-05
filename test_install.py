@@ -74,7 +74,7 @@ class TestConfigBuilding(unittest.TestCase):
         self.assertIsNone(cfg["handoff_group_id"])
         # 新开关仓库默认值
         self.assertIs(cfg["anti_recall"], False)
-        self.assertIs(cfg["presence_pause"], True)
+        self.assertIs(cfg["presence_pause"], False)
         self.assertIs(cfg["mirror_auto_read"], False)
         # 单账号默认:只有 main 且 enabled
         self.assertEqual(cfg["accounts"],
