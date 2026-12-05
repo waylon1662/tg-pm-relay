@@ -1,6 +1,16 @@
+<div align="center">
+
 # tg-pm-relay — Telegram 私聊自动转发（话题版）
 
+[![GitHub stars](https://img.shields.io/github/stars/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/stargazers)
+[![Release](https://img.shields.io/github/v/release/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/releases)
+[![Last commit](https://img.shields.io/github/last-commit/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/commits)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Telethon 1.46](https://img.shields.io/badge/Telethon-1.46-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
+
 [简体中文](README.md) | [English](README.en.md)
+
+</div>
 
 把陌生人的 Telegram 私聊自动转发进你的私有话题群，一人一个话题；你在话题里打字回复，消息会以你本人的名义发回给对方。适合不想让陌生人直接打扰主号、又要统一处理私聊的人。
 
@@ -13,6 +23,25 @@ python3 install.py
 ```
 
 运行后按中文提示一步步走即可：填 api_id、机器人 token、扫码登录、自动建群、写配置、托管服务。单账号默认，多账号可选。
+
+## 目录
+
+- [一键部署](#一键部署)
+- [功能](#功能)
+- [原理](#原理)
+- [安装](#安装)
+- [命令（在话题里发）](#命令在话题里发)
+- [广告隔离复查](#广告隔离复查)
+- [siy 开话题](#siy-开话题)
+- [启动对账](#启动对账)
+- [多账号支持](#多账号支持)
+- [重放防护](#重放防护)
+- [运维脚本（scripts/）](#运维脚本scripts)
+- [热重载](#热重载)
+- [注意事项](#注意事项)
+- [文件说明](#文件说明)
+- [联系方式](#联系方式)
+- [致谢](#致谢)
 
 ## 功能
 
@@ -53,7 +82,8 @@ python3 install.py
 
 向导会按中文提示一步步引导：装依赖 → 填 api_id/api_hash → 填机器人 token（自动校验）→ 扫码登录你的账号（二维码过期自动刷新，扫码不可用时可改手机号+验证码）→ 自动建话题群并把机器人设为管理员 → 写好全部配置文件 → 生成并启动 systemd 服务。单账号默认，多账号可选（向导里会问一句，默认关）。先看流程不想真装可以加 `--dry-run`。密钥只在本机终端输入，不写进任何日志；生成的 session 文件等于登录凭证，千万不要外泄。
 
-### 手动安装（备选）
+<details>
+<summary><b>手动安装（备选）</b></summary>
 
 不想用向导的话，也可以按下面步骤手动装：
 
@@ -72,6 +102,8 @@ python3 install.py
    ```
    首次运行会让你输手机号+验证码登录你的账号（机器人用 token 自动登录）。登录成功后生成 `relay.session` 和 `bot.session`，**这两个文件等于登录凭证，千万不要外泄**。
 6. **常驻运行**（可选）：参考 `tg-relay3.service.example` 写 systemd 服务，或用 `nohup` / tmux 挂着。
+
+</details>
 
 ## 命令（在话题里发）
 
@@ -151,21 +183,30 @@ python3 install.py
 
 字段说明：
 
-- `tag`：账号唯一标识；`session`：该账号的 session 文件名；`enabled`：是否启用。
-- `label`：账号昵称，话题标题前缀 = label +「·」，信息卡/话题列表/日志都用它；不填时登录后自动用该账号的 Telegram 显示名。
-- `group_id`：该账号自己的论坛群 ID（负数）；与主群相同时不镜像。
-- `mirror`：是否镜像到主群（默认主账号关、其他账号开）。
-- `presence_window_min`：在用检测窗口（分钟，默认 10）——连续这么久无活跃信号才恢复镜像。
-- `presence_poll_sec`：在用检测轮询间隔（秒，默认 60）。
-- `mirror_backfill`：暂停期间的消息恢复后是否补镜像（默认 false，不补）。
+| 字段 | 说明 |
+|---|---|
+| `tag` | 账号唯一标识 |
+| `session` | 该账号的 session 文件名 |
+| `enabled` | 是否启用 |
+| `label` | 账号昵称，话题标题前缀 = label +「·」，信息卡/话题列表/日志都用它；不填时登录后自动用该账号的 Telegram 显示名 |
+| `group_id` | 该账号自己的论坛群 ID（负数）；与主群相同时不镜像 |
+| `mirror` | 是否镜像到主群（默认主账号关、其他账号开） |
+| `presence_window_min` | 在用检测窗口（分钟，默认 10）——连续这么久无活跃信号才恢复镜像 |
+| `presence_poll_sec` | 在用检测轮询间隔（秒，默认 60） |
+| `mirror_backfill` | 暂停期间的消息恢复后是否补镜像（默认 false，不补） |
 
-部署要点（每个新账号）：推荐用一键脚本 `setup_account.py`（建自有论坛群、机器人入群设管理员、新账号加入主群与媒体中转群、两边「始终共享」隐私例外全自动，幂等可重跑；拉入被隐私限制时自动改走邀请链接并验证成员真的在群里），完整步骤和实测清单见 [DEPLOY-multi-account.md](DEPLOY-multi-account.md)，在用检测设计见 [multi-account-presence-design.md](multi-account-presence-design.md)。手动等价步骤：
+部署要点（每个新账号）：推荐用一键脚本 `setup_account.py`（建自有论坛群、机器人入群设管理员、新账号加入主群与媒体中转群、两边「始终共享」隐私例外全自动，幂等可重跑；拉入被隐私限制时自动改走邀请链接并验证成员真的在群里），完整步骤和实测清单见 [DEPLOY-multi-account.md](DEPLOY-multi-account.md)，在用检测设计见 [multi-account-presence-design.md](multi-account-presence-design.md)。
+
+<details>
+<summary><b>手动等价步骤</b></summary>
 
 1. 建该账号自己的论坛群（开启话题功能），把机器人拉进群并设为管理员（需要管理话题权限）。
 2. 把该账号加进主群和媒体中转群（镜像转发/媒体中转要用）。
 3. 用 `login_session.py` 生成该账号的 session：`./venv/bin/python login_session.py relay2`，按提示输手机号+验证码（两步验证密码只在终端输）。
 4. 各账号按上文前提互设共享在线状态（先把主群加进「最后上线」隐私的「始终共享」例外，再互加联系人并设为联系人可见，见上文前提）。
 5. 把 `relay.json` 里该账号的 `enabled` 改为 `true`，重启服务（多账号属于核心层改动，不能只靠热重载），看日志确认各账号都登录成功、镜像开关正常。
+
+</details>
 
 ## 重放防护
 
@@ -201,18 +242,20 @@ python3 install.py
 
 ## 文件说明
 
-- `install.py` — 交互式一键部署向导（装依赖→填凭证→扫码登录→自动建群→写配置→托管服务，`--dry-run` 可只看流程）
-- `test_install.py` — 向导的离线测试
-- `relay3.py` — 核心：连接、状态、热重载机制（一般不用改）
-- `relay_state.py` — 状态结构与账号配置解析（多账号状态迁移，纯逻辑）
-- `relay_logic.py` — 逻辑层：转发、过滤、命令（可热重载）
-- `login_session.py` — 部署时给新账号生成 session 的交互登录脚本
-- `setup_account.py` — 多账号一键部署：建群/入群/隐私例外（幂等可重跑）
-- `check_missed.py` — 断线漏发补查（先停服务再跑，或 `--dry-run` 只读预演）
-- `spam_filter.py` — 垃圾过滤词表与打分（可热重载）
-- `tests/` — 离线测试（189 个，`python -m unittest discover -s tests`；另有 `test_install.py` 22 个向导测试，共 211 个）
-- `DEPLOY-multi-account.md` / `multi-account-presence-design.md` — 多账号部署步骤与在用检测设计
-- `state3.json` — 运行状态（话题映射/拉黑名单，自动生成，不要手改）
+| 文件 | 说明 |
+|---|---|
+| `install.py` | 交互式一键部署向导（装依赖→填凭证→扫码登录→自动建群→写配置→托管服务，`--dry-run` 可只看流程） |
+| `test_install.py` | 向导的离线测试 |
+| `relay3.py` | 核心：连接、状态、热重载机制（一般不用改） |
+| `relay_state.py` | 状态结构与账号配置解析（多账号状态迁移，纯逻辑） |
+| `relay_logic.py` | 逻辑层：转发、过滤、命令（可热重载） |
+| `login_session.py` | 部署时给新账号生成 session 的交互登录脚本 |
+| `setup_account.py` | 多账号一键部署：建群/入群/隐私例外（幂等可重跑） |
+| `check_missed.py` | 断线漏发补查（先停服务再跑，或 `--dry-run` 只读预演） |
+| `spam_filter.py` | 垃圾过滤词表与打分（可热重载） |
+| `tests/` | 离线测试（189 个，`python -m unittest discover -s tests`；另有 `test_install.py` 22 个向导测试，共 211 个） |
+| `DEPLOY-multi-account.md` / `multi-account-presence-design.md` | 多账号部署步骤与在用检测设计 |
+| `state3.json` | 运行状态（话题映射/拉黑名单，自动生成，不要手改） |
 
 ## 联系方式
 
