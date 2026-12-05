@@ -55,8 +55,8 @@ python3 install.py
 
 不想用向导的话，也可以按下面步骤手动装：
 
-1. **建话题群**：建一个私有群，开启「话题」功能，把你的机器人拉进群并设为管理员（需要管理话题权限）。
-2. **建机器人**：找 @BotFather 建一个机器人，拿到 token；关闭它的 Group Privacy（`/setprivacy` 设为 Disable），否则它读不到群消息。
+1. **建机器人**：找 @BotFather 建一个机器人，拿到 token；关闭它的 Group Privacy（`/setprivacy` 设为 Disable），否则它读不到群消息。
+2. **建话题群**：建一个私有群，开启「话题」功能，把机器人拉进群并设为管理员（需要管理话题权限）。
 3. **拿 api_id/api_hash**：到 https://my.telegram.org 登录后创建应用，拿到 api_id 和 api_hash。
 4. **填配置**（复制示例文件改名）：
    - `relay.json.example` → `relay.json`：填 `group_id`（话题群 ID，负数）、`bot_id`、`bot_username`；`handoff_group_id` 可选（媒体中转群，不填则用机器人私聊中转）；`update_notify` 可选（版本自查提示，默认开，设 `false` 则只记日志）；`anti_recall` 可选（防撤回，默认关）。默认只启用主账号，多账号是可选功能（见下文）。
@@ -173,7 +173,7 @@ python3 install.py
 
 三个通用小脚本，本地或远程（ssh）都能跑，输出和退出码都适合挂 cron、systemd timer 或任何 AI 助手的轮询钩子——平时脚本自己跑，出事了再通知人，不用让 AI 一直盯着：
 
-- `scripts/backup.sh`：备份 `state3.json` + 两个 session（保留最近 7 份）。退出码 0 成功、非 0 失败。
+- `scripts/backup.sh`：备份 `state3.json` + 全部 session（保留最近 7 份）。退出码 0 成功、非 0 失败。
 - `scripts/health_check.sh`：查 relay 服务是否在运行。退出码 0 在运行、1 不在运行、2 检查失败。
 - `scripts/quarantine_check.sh`：查隔离名单还有没有人等复查。退出码 0 无人、2 有人（输出名单）、1 检查失败。
 
@@ -192,7 +192,7 @@ python3 install.py
 
 ## 注意事项
 
-- **联系人不转发**：判断只看是不是联系人，不看谁先发消息。想让某人不进转发，先把他加为联系人。
+- **联系人也进话题**：联系人的私聊同样转发进话题，但免垃圾过滤、免自动归档+静音，首次建话题时自动补最近 50 条历史（双向）。
 - **垃圾过滤可调**：词表和阈值在 `spam_filter.py`，改完自动热重载。误杀的正常消息去原私聊回复即可，或发 `/unblock <ID>` 解除拉黑。
 - **账号安全**：`relay.session`、`bot.session`、`bot-token.txt`、`tg-api.json` 不要提交到 git、不要发给别人（仓库的 `.gitignore` 已默认排除）。
 - 本脚本是个人自用工具，请自行评估 Telegram 服务条款与账号风险。
@@ -208,7 +208,7 @@ python3 install.py
 - `setup_account.py` — 多账号一键部署：建群/入群/隐私例外（幂等可重跑）
 - `check_missed.py` — 断线漏发补查（先停服务再跑，或 `--dry-run` 只读预演）
 - `spam_filter.py` — 垃圾过滤词表与打分（可热重载）
-- `tests/` — 离线测试（188 个，`python -m unittest discover -s tests`）
+- `tests/` — 离线测试（189 个，`python -m unittest discover -s tests`；另有 `test_install.py` 22 个向导测试，共 211 个）
 - `DEPLOY-multi-account.md` / `multi-account-presence-design.md` — 多账号部署步骤与在用检测设计
 - `state3.json` — 运行状态（话题映射/拉黑名单，自动生成，不要手改）
 
