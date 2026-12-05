@@ -498,12 +498,16 @@ class TestAsyncRouting(unittest.IsolatedAsyncioTestCase):
             return None
 
         orig_loop, orig_cmds = logic._update_loop, logic._set_bot_commands
+        orig_cfg = logic._cfg
         logic._update_loop = _noop
         logic._set_bot_commands = _noop
+        # 显式开在用暂停(默认已改关),不依赖同目录 relay.json 的实际值
+        logic._cfg = lambda k, d=None: True if k == "presence_pause" else orig_cfg(k, d)
         try:
             handlers = logic.register(self.ctx)
         finally:
             logic._update_loop, logic._set_bot_commands = orig_loop, orig_cmds
+            logic._cfg = orig_cfg
         # 每账号 7 个 userbot handler + 机器人 4 个
         self.assertEqual(len(handlers), 7 * 2 + 4)
         self.assertEqual(len(self.main.client.handlers), 7)
@@ -808,10 +812,12 @@ class TestAntiRecall(unittest.IsolatedAsyncioTestCase):
 
 
 class TestPresence(unittest.IsolatedAsyncioTestCase):
-    """在用检测状态机:命中->暂停镜像,窗口内无信号->恢复。"""
+    """在用检测状态机:命中->暂停镜像,窗口内无信号->恢复。
+    presence_pause 默认关(2026-12-05 改定案),本组测试显式开启。"""
 
     def setUp(self):
         self.ctx, self.main, self.alt, self.logs = make_ctx()
+        self.ctx.presence_pause = True
         logic.C = self.ctx
         self.alt.topics["555"] = 200
         self.alt.verified_topics.add("555")
@@ -1145,6 +1151,25 @@ class TestPresencePauseOff(unittest.IsolatedAsyncioTestCase):
         logic._update_loop = _noop
         logic._set_bot_commands = _noop
         logic._cfg = lambda k, d=None: False if k == "presence_pause" else orig_cfg(k, d)
+        try:
+            logic.register(self.ctx)
+        finally:
+            logic._update_loop, logic._set_bot_commands = orig_loop, orig_cmds
+            logic._cfg = orig_cfg
+        self.assertFalse(self.ctx.presence_pause)
+        self.assertEqual(self.ctx._presence_tasks, [])
+
+    async def test_register_presence_pause_default_off(self):
+        # 配置里没写 presence_pause 时默认关(2026-12-05 改定案):
+        # 子账号不论是否在线都镜像,在用检测轮询不启动
+        async def _noop():
+            return None
+
+        orig_loop, orig_cmds = logic._update_loop, logic._set_bot_commands
+        orig_cfg = logic._cfg
+        logic._update_loop = _noop
+        logic._set_bot_commands = _noop
+        logic._cfg = lambda k, d=None: d if k == "presence_pause" else orig_cfg(k, d)
         try:
             logic.register(self.ctx)
         finally:
