@@ -1681,7 +1681,7 @@ def _parse_dm_reactors(reactions, acct_id, peer_id):
     识别依据(2026-12-05 实测私聊也下发):recent_reactions 的 peer_id +
     ReactionCount.chosen_order(本账号是否贴过);1:1 里 chosen 之外多出的
     count 必是对方贴的,据此补全。recent_reactions 字段缺失时不做 count
-    推断,识别不到的 key 不进 reactors(调用方回退本地代贴,不误判归属)。"""
+    推断,识别不到的 key 不进 reactors(调用方回退由本账号贴,不误判归属)。"""
     agg = set()
     reactors = {}
     if reactions is None:
