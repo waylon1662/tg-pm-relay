@@ -125,27 +125,46 @@ def normalize(text):
     return _SEPARATORS.sub("", text).lower()
 
 
+# 性能(2026-12-05):模式在模块加载时预编译,避免每条消息走 re 缓存查找;
+# 双关键词小写形式预计算。匹配语义与逐条 re.search(p, ..., IGNORECASE) 完全一致。
+_SEVERE_RE = [re.compile(p, re.IGNORECASE) for p in SEVERE_PATTERNS]
+_MODERATE_RE = [re.compile(p, re.IGNORECASE) for p in MODERATE_PATTERNS]
+_LOW_RE = [re.compile(p, re.IGNORECASE) for p in LOW_PATTERNS]
+_SINGLE_RE = [re.compile(p, re.IGNORECASE) for p in SINGLE_PATTERNS]
+_ETH_RE = re.compile(r"\beth\b")
+_TG_RE = re.compile(r"\btg\b")
+_TME_PLUS_RE = re.compile(r"t\.me/\+\w+")
+_DUAL_KW1_L = [kw.lower() for kw in DUAL_KW1]
+_DUAL_KW2_L = [kw.lower() for kw in DUAL_KW2]
+
+
 def _tier_score(text):
     score = 0
-    for p in SEVERE_PATTERNS:
-        if re.search(p, text, re.IGNORECASE):
+    for p in _SEVERE_RE:
+        if p.search(text):
             score += 3
-    for p in MODERATE_PATTERNS:
-        if re.search(p, text, re.IGNORECASE):
+            if score >= 9:
+                return 9  # 与 min(score, 9) 等价,提前退出省掉剩余模式扫描
+    for p in _MODERATE_RE:
+        if p.search(text):
             score += 2
-    for p in LOW_PATTERNS:
-        if re.search(p, text, re.IGNORECASE):
+            if score >= 9:
+                return 9
+    for p in _LOW_RE:
+        if p.search(text):
             score += 1
-    return min(score, 9)
+            if score >= 9:
+                return 9
+    return score
 
 
 def _dual_match(norm):
     if not norm:
         return False
-    has1 = any(kw.lower() in norm for kw in DUAL_KW1)
+    has1 = any(kw in norm for kw in _DUAL_KW1_L)
     if not has1:
         return False
-    return any(kw.lower() in norm for kw in DUAL_KW2)
+    return any(kw in norm for kw in _DUAL_KW2_L)
 
 
 AD_THRESHOLD = 3
@@ -160,20 +179,21 @@ def ad_score(text):
     reasons = []
     if score:
         reasons.append(f"关键词打分 {score}")
-    if re.search(r"\beth\b", text.lower()):
+    lowered = text.lower()
+    if _ETH_RE.search(lowered):
         score += 2
         reasons.append("eth")
-    if re.search(r"\btg\b", text.lower()):
+    if _TG_RE.search(lowered):
         score += 1
         reasons.append("tg")
-    if len(re.findall(r"t\.me/\+\w+", norm)) >= 2:
+    if len(_TME_PLUS_RE.findall(norm)) >= 2:
         score = max(score, AD_THRESHOLD)
         reasons.append("多个 t.me/+ 邀请链接")
     if _dual_match(norm):
         score = max(score, AD_THRESHOLD)
         reasons.append("双关键词")
-    for p in SINGLE_PATTERNS:
-        if re.search(p, norm, re.IGNORECASE):
+    for p in _SINGLE_RE:
+        if p.search(norm):
             score = max(score, AD_THRESHOLD)
             reasons.append("单关键词")
             break
@@ -188,18 +208,19 @@ def is_spam(text):
     score = _tier_score(norm)
     # 短词只在原始文本上按词界匹配:归一化去空格会把 "not get" 拼成 "tg"、
     # "separate thing" 拼成 "eth",这两种误杀都出在 2026-11-16 的 Ascan 消息上。
-    if re.search(r"\beth\b", text.lower()):
+    lowered = text.lower()
+    if _ETH_RE.search(lowered):
         score += 2
-    if re.search(r"\btg\b", text.lower()):
+    if _TG_RE.search(lowered):
         score += 1
     if score >= 3:
         return True
     # 一条消息里带 2 个以上 t.me/+ 私密邀请链接,基本是群发广告(2026-11-19:“在????”ToDo 条目全是图片+链接,文字只剩 4 个链接)
-    if len(re.findall(r"t\.me/\+\w+", norm)) >= 2:
+    if len(_TME_PLUS_RE.findall(norm)) >= 2:
         return True
     if _dual_match(norm):
         return True
-    for p in SINGLE_PATTERNS:
-        if re.search(p, norm, re.IGNORECASE):
+    for p in _SINGLE_RE:
+        if p.search(norm):
             return True
     return False
