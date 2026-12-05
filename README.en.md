@@ -1,6 +1,16 @@
+<div align="center">
+
 # tg-pm-relay — Automatic Telegram DM Forwarding (Forum Topics)
 
+[![GitHub stars](https://img.shields.io/github/stars/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/stargazers)
+[![Release](https://img.shields.io/github/v/release/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/releases)
+[![Last commit](https://img.shields.io/github/last-commit/waylon1662/tg-pm-relay?style=flat-square)](https://github.com/waylon1662/tg-pm-relay/commits)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
+[![Telethon 1.46](https://img.shields.io/badge/Telethon-1.46-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://github.com/LonamiWebs/Telethon)
+
 [简体中文](README.md) | [English](README.en.md)
+
+</div>
 
 Automatically forwards strangers' Telegram DMs into your private forum group, one topic per person. Type a reply in the topic and it is sent back to them in your own name. For people who don't want strangers bothering their main account directly but still need to handle DMs in one place.
 
@@ -13,6 +23,25 @@ python3 install.py
 ```
 
 Just follow the step-by-step prompts (in Chinese): enter api_id, bot token, scan the QR code to log in, auto-create the group, write the config, and set up the service. Single account by default; multi-account is optional.
+
+## Table of Contents
+
+- [One-Click Deploy](#one-click-deploy)
+- [Features](#features)
+- [How It Works](#how-it-works)
+- [Installation](#installation)
+- [Commands (send in a topic)](#commands-send-in-a-topic)
+- [Ad Quarantine Review](#ad-quarantine-review)
+- [Opening a Topic with siy](#opening-a-topic-with-siy)
+- [Startup Reconciliation](#startup-reconciliation)
+- [Multi-Account Support](#multi-account-support)
+- [Replay Protection](#replay-protection)
+- [Ops Scripts (scripts/)](#ops-scripts-scripts)
+- [Hot Reload](#hot-reload)
+- [Notes](#notes)
+- [Files](#files)
+- [Contact](#contact)
+- [Acknowledgements](#acknowledgements)
 
 ## Features
 
@@ -53,7 +82,8 @@ python3 install.py
 
 The wizard walks you through (prompts are in Chinese): install dependencies → enter api_id/api_hash → enter the bot token (auto-validated) → scan a QR code to log in your account (the QR auto-refreshes when it expires; phone number + code is available if scanning isn't) → auto-create the topic group and make the bot an admin → write all config files → generate and start the systemd service. Single account by default; multi-account is optional (the wizard asks once, default off). Add `--dry-run` to preview the flow without installing. Secrets are only typed into your local terminal and never written to any log; the generated session files are login credentials — never share them.
 
-### Manual Installation (Alternative)
+<details>
+<summary><b>Manual Installation (Alternative)</b></summary>
 
 If you'd rather not use the wizard, install manually:
 
@@ -72,6 +102,8 @@ If you'd rather not use the wizard, install manually:
    ```
    On first run you'll log in your account with phone number + code (the bot logs in automatically with its token). This generates `relay.session` and `bot.session` — **these two files are login credentials; never share them**.
 6. **Run it persistently** (optional): write a systemd service based on `tg-relay3.service.example`, or keep it running with `nohup` / tmux.
+
+</details>
 
 ## Commands (send in a topic)
 
@@ -151,21 +183,30 @@ Config: add an entry to the `accounts` list in `relay.json` (the first entry is 
 
 Fields:
 
-- `tag`: unique account identifier; `session`: that account's session filename; `enabled`: whether it's on.
-- `label`: account nickname; the topic-title prefix is label + "·", and info cards / topic lists / logs all use it. If unset, the account's Telegram display name is used after login.
-- `group_id`: that account's own forum group ID (negative); if it equals the main group, no mirroring.
-- `mirror`: whether to mirror to the main group (default: off for the main account, on for others).
-- `presence_window_min`: presence-detection window in minutes (default 10) — mirroring resumes only after this long with no activity signals.
-- `presence_poll_sec`: presence-detection polling interval in seconds (default 60).
-- `mirror_backfill`: whether messages from a paused period are backfilled after resuming (default false, no backfill).
+| Field | Description |
+|---|---|
+| `tag` | Unique account identifier |
+| `session` | That account's session filename |
+| `enabled` | Whether it's on |
+| `label` | Account nickname; the topic-title prefix is label + "·", and info cards / topic lists / logs all use it. If unset, the account's Telegram display name is used after login |
+| `group_id` | That account's own forum group ID (negative); if it equals the main group, no mirroring |
+| `mirror` | Whether to mirror to the main group (default: off for the main account, on for others) |
+| `presence_window_min` | Presence-detection window in minutes (default 10) — mirroring resumes only after this long with no activity signals |
+| `presence_poll_sec` | Presence-detection polling interval in seconds (default 60) |
+| `mirror_backfill` | Whether messages from a paused period are backfilled after resuming (default false, no backfill) |
 
-Deployment notes (per new account): the one-click script `setup_account.py` is recommended (creates the account's own forum group, adds the bot as admin, joins the new account to the main group and the media relay group, and sets "Always Share" privacy exceptions on both sides — all automatic, idempotent, safe to re-run; if a direct add is blocked by privacy settings it falls back to an invite link and verifies membership). Full steps and a live-test checklist are in [DEPLOY-multi-account.md](DEPLOY-multi-account.md) (Chinese), and the presence-detection design is in [multi-account-presence-design.md](multi-account-presence-design.md) (Chinese). The manual equivalent:
+Deployment notes (per new account): the one-click script `setup_account.py` is recommended (creates the account's own forum group, adds the bot as admin, joins the new account to the main group and the media relay group, and sets "Always Share" privacy exceptions on both sides — all automatic, idempotent, safe to re-run; if a direct add is blocked by privacy settings it falls back to an invite link and verifies membership). Full steps and a live-test checklist are in [DEPLOY-multi-account.md](DEPLOY-multi-account.md) (Chinese), and the presence-detection design is in [multi-account-presence-design.md](multi-account-presence-design.md) (Chinese).
+
+<details>
+<summary><b>The manual equivalent</b></summary>
 
 1. Create the account's own forum group (enable Topics), add the bot and promote it to admin (needs the manage-topics permission).
 2. Add the account to the main group and the media relay group (needed for mirroring/media relay).
 3. Generate the account's session with `login_session.py`: `./venv/bin/python login_session.py relay2`, then enter phone number + code as prompted (the two-step verification password is only typed in the terminal).
 4. Set up shared online status between accounts as described in the prerequisite above (first add the main group to the "Always Share" exceptions under Last Seen privacy, then add each other as contacts and set it to contacts-visible).
 5. Set that account's `enabled` to `true` in `relay.json` and restart the service (multi-account is a core-layer change; hot reload alone isn't enough). Check the logs to confirm every account logged in and mirroring is on.
+
+</details>
 
 ## Replay Protection
 
@@ -201,18 +242,20 @@ Forwarding/filtering/command logic lives in `relay_logic.py`, and the filter wor
 
 ## Files
 
-- `install.py` — interactive one-click deploy wizard (dependencies → credentials → QR login → auto-create group → write config → set up service; `--dry-run` previews the flow)
-- `test_install.py` — offline tests for the wizard
-- `relay3.py` — core: connections, state, hot-reload mechanism (usually no need to edit)
-- `relay_state.py` — state structure and account-config parsing (multi-account state migration, pure logic)
-- `relay_logic.py` — logic layer: forwarding, filtering, commands (hot-reloadable)
-- `login_session.py` — interactive login script that generates a session for a new account at deploy time
-- `setup_account.py` — one-click multi-account deploy: create groups / join groups / privacy exceptions (idempotent, safe to re-run)
-- `check_missed.py` — backfill check for messages missed during downtime (stop the service first, or `--dry-run` for a read-only preview)
-- `spam_filter.py` — spam-filter wordlist and scoring (hot-reloadable)
-- `tests/` — offline tests (189 tests, `python -m unittest discover -s tests`; plus 22 wizard tests in `test_install.py`, 211 total)
-- `DEPLOY-multi-account.md` / `multi-account-presence-design.md` — multi-account deployment steps and presence-detection design (Chinese)
-- `state3.json` — runtime state (topic mappings / blocklist, auto-generated, don't edit by hand)
+| File | Description |
+|---|---|
+| `install.py` | Interactive one-click deploy wizard (dependencies → credentials → QR login → auto-create group → write config → set up service; `--dry-run` previews the flow) |
+| `test_install.py` | Offline tests for the wizard |
+| `relay3.py` | Core: connections, state, hot-reload mechanism (usually no need to edit) |
+| `relay_state.py` | State structure and account-config parsing (multi-account state migration, pure logic) |
+| `relay_logic.py` | Logic layer: forwarding, filtering, commands (hot-reloadable) |
+| `login_session.py` | Interactive login script that generates a session for a new account at deploy time |
+| `setup_account.py` | One-click multi-account deploy: create groups / join groups / privacy exceptions (idempotent, safe to re-run) |
+| `check_missed.py` | Backfill check for messages missed during downtime (stop the service first, or `--dry-run` for a read-only preview) |
+| `spam_filter.py` | Spam-filter wordlist and scoring (hot-reloadable) |
+| `tests/` | Offline tests (189 tests, `python -m unittest discover -s tests`; plus 22 wizard tests in `test_install.py`, 211 total) |
+| `DEPLOY-multi-account.md` / `multi-account-presence-design.md` | Multi-account deployment steps and presence-detection design (Chinese) |
+| `state3.json` | Runtime state (topic mappings / blocklist, auto-generated, don't edit by hand) |
 
 ## Contact
 
