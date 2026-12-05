@@ -1,1 +1,36 @@
-{"api_config":"tg-api.json","bot_id":123456789,"bot_username":"your_bot_username","dm_enabled":true,"group_id":-1000000000000,"handoff_group_id":null,"ignore_ids":[],"mark_read_on_forward":false,"orig_relay_log":"","reconcile_cleanup":false,"reconcile_enabled":false,"siy_enabled":true,"update_notify":true}
+{
+  "_comment": "默认单账号开箱即用:只需填 group_id(你的论坛群)、bot_id、bot_username。多账号为可选功能,默认关闭——accounts 里第二条是 disabled 示例,需要时按 README「多账号支持」一节添加账号并把 enabled 改为 true。",
+  "group_id": -1001234567890,
+  "handoff_group_id": null,
+  "bot_id": 123456789,
+  "bot_username": "your_bot_username",
+  "mibot_config": "tg-api.json",
+  "ignore_ids": [],
+  "dm_enabled": true,
+  "siy_enabled": true,
+  "mark_read_on_forward": false,
+  "reconcile_enabled": false,
+  "reconcile_cleanup": false,
+  "update_notify": true,
+  "anti_recall": false,
+  "presence_pause": true,
+  "mirror_auto_read": false,
+  "accounts": [
+    {
+      "tag": "main",
+      "session": "relay",
+      "enabled": true
+    },
+    {
+      "tag": "alt",
+      "session": "relay2",
+      "enabled": false,
+      "label": "",
+      "group_id": -1009999999999,
+      "mirror": true,
+      "presence_window_min": 10,
+      "presence_poll_sec": 60,
+      "mirror_backfill": false
+    }
+  ]
+}
