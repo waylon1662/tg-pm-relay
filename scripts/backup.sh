@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tg-pm-relay 状态备份:把 state3.json 和两个 session 备份一份,保留最近 N 份。
+# tg-pm-relay 状态备份:把 state3.json 和全部 session(多账号时含 relay2 等)备份一份,保留最近 N 份。
 #
 # 用法(在 relay 所在机器上直接跑):
 #   ./scripts/backup.sh
@@ -32,18 +32,25 @@ SSH_OPTS="${SSH_OPTS:-}"
 DEST="$BACKUP_DIR/$(date +%Y%m%d)"
 mkdir -p "$DEST"
 
-FILES=(state3.json relay.session bot.session)
 if [ -n "$REMOTE" ]; then
   [ -n "$REMOTE_DIR" ] || { echo "REMOTE 模式需要设置 REMOTE_DIR" >&2; exit 2; }
   SCP=(scp -P "$SSH_PORT")
-  [ -n "$SSH_KEY" ] && SCP+=(-i "$SSH_KEY")
-  [ -n "$SSH_OPTS" ] && SCP+=($SSH_OPTS)
+  SSH=(ssh -p "$SSH_PORT" -o ConnectTimeout=15)
+  [ -n "$SSH_KEY" ] && SCP+=(-i "$SSH_KEY") && SSH+=(-i "$SSH_KEY")
+  [ -n "$SSH_OPTS" ] && SCP+=($SSH_OPTS) && SSH+=($SSH_OPTS)
+  # 远程列出全部 session(多账号时不止 relay/bot 两个)
+  mapfile -t SESSIONS < <("${SSH[@]}" "$REMOTE" "ls $REMOTE_DIR/*.session 2>/dev/null" | xargs -r -n1 basename)
+  FILES=(state3.json "${SESSIONS[@]}")
   for f in "${FILES[@]}"; do
     "${SCP[@]}" "$REMOTE:$REMOTE_DIR/$f" "$DEST/$f"
   done
 else
+  shopt -s nullglob
+  SESSIONS=("$RELAY_DIR"/*.session)
+  shopt -u nullglob
+  FILES=("$RELAY_DIR/state3.json" "${SESSIONS[@]}")
   for f in "${FILES[@]}"; do
-    cp "$RELAY_DIR/$f" "$DEST/$f"
+    cp "$f" "$DEST/$(basename "$f")"
   done
 fi
 chmod 600 "$DEST"/*
