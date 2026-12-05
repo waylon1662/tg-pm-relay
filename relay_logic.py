@@ -93,9 +93,10 @@ def register(ctx):
     C.mark_read_on_forward = _cfg("mark_read_on_forward", False) is True
     # 防撤回(2026-12-05):对方删自己私聊消息时保留话题副本并标记。默认关(原行为:同步删副本)。
     C.anti_recall = _cfg("anti_recall", False) is True
-    # 在用暂停(2026-12-05 用户 改定案):默认开(检测到本人在用非主账号时暂停镜像);
-    # 关掉则全部镜像到主群,在用检测轮询也不再启动(省请求)。
-    C.presence_pause = _cfg("presence_pause", True) is not False
+    # 在用暂停(2026-12-05 用户 改定案):默认关——子账号不论是否在线都镜像到主群;
+    # 设 true 才开启按在线状态暂停镜像(检测到本人在用非主账号时暂停),
+    # 关时在用检测轮询也不启动(省请求)。
+    C.presence_pause = _cfg("presence_pause", False) is True
     # 镜像话题自动标已读(2026-12-05 用户 定案):主群里带前缀的镜像话题
     # 收到镜像消息后自动标已读,不让大号群出现未读数字角标。默认关。
     # 只标主群镜像话题,不动私聊已读回执(mark_read_on_forward 不受影响)。
@@ -240,7 +241,7 @@ def _mirror_applies(acct):
     presence_pause 关时(2026-12-05 用户 改定案)不看在用状态,全部镜像。"""
     if not _mirror_enabled(acct):
         return False
-    if not getattr(C, "presence_pause", True):
+    if not getattr(C, "presence_pause", False):
         return True
     return not getattr(acct, "presence_active", False)
 
@@ -2429,7 +2430,7 @@ async def _mirror_inbound(sender, msg, acct):
     presence_pause 关时不看在用状态,全部镜像(2026-12-05 用户 改定案)。"""
     if not _mirror_enabled(acct):
         return
-    if getattr(C, "presence_pause", True) and getattr(acct, "presence_active", False):
+    if getattr(C, "presence_pause", False) and getattr(acct, "presence_active", False):
         if getattr(acct, "mirror_backfill", False):
             acct.mirror_pending.append((int(sender.id), int(msg.id)))
             C.log(f"镜像暂停中,排队待补 user={sender.id} msg={msg.id} acct={acct.tag}")
@@ -3037,7 +3038,7 @@ async def on_user_outgoing(event, acct=None):
     acct = _acct_or_main(acct)
     if event.is_private:
         # presence_pause 关时不记在用信号(2026-12-05 用户 改定案:全部镜像)
-        if (getattr(C, "presence_pause", True) and _mirror_enabled(acct)
+        if (getattr(C, "presence_pause", False) and _mirror_enabled(acct)
                 and not is_replay(event.message)):
             asyncio.create_task(
                 _presence_outgoing_check(acct, int(event.message.id)))
