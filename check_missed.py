@@ -28,20 +28,42 @@ BASE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, BASE)
 
 CUTOFF = datetime(2026, 11, 30, 10, 19, tzinfo=timezone.utc)  # 2026-11-30 18:19 CST 误删恢复点
-FORWARD_RE = re.compile(r"(?:转发私聊|垃圾私聊|补发私聊|补发垃圾私聊|补转发漏掉的私聊) user=(\d+) -> .*?msg=(\d+)")
+# 多账号后非主账号的去重行带 " acct=<tag>" 后缀(主账号行不变);去重键带账号,
+# 避免同一个人跟多个号聊时 (user,msg) 跨账号撞号误判已转发。
+FORWARD_RE = re.compile(r"(?:转发私聊|垃圾私聊|补发私聊|补发垃圾私聊|补转发漏掉的私聊) user=(\d+) -> .*?msg=(\d+)(?: acct=(\w+))?")
 DRY = "--dry-run" in sys.argv
 
 
+_done_cache = {}  # path -> (已读字节数, done 集合)
+
+
 def load_done(path):
-    done = set()
+    """读 relay.log 的去重集合。增量读(2026-12-05 性能):只读上次之后
+    追加的部分,避免正式补发时每条候选都全量重读日志(日志无上限增长)。
+    文件被截断/轮换(变小)时从头重读;只推进到最后一个换行,半行下次再读。"""
     try:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                m = FORWARD_RE.search(line)
-                if m:
-                    done.add((int(m.group(1)), int(m.group(2))))
-    except FileNotFoundError:
-        pass
+        size = os.path.getsize(path)
+    except OSError:
+        return set()
+    ent = _done_cache.get(path)
+    if ent is not None and ent[0] == size:
+        return ent[1]
+    start = ent[0] if ent is not None and ent[0] < size else 0
+    done = set(ent[1]) if start else set()
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            chunk = f.read()
+    except OSError:
+        return done
+    nl = chunk.rfind(b"\n")
+    if nl < 0:
+        return done
+    for line in chunk[: nl + 1].decode("utf-8", "replace").splitlines():
+        m = FORWARD_RE.search(line)
+        if m:
+            done.add((m.group(3) or "main", int(m.group(1)), int(m.group(2))))
+    _done_cache[path] = (start + nl + 1, done)
     return done
 
 
@@ -50,8 +72,12 @@ async def main():
 
     logic = relay3._load_logic_module()
     C = relay3.ctx
-    if not hasattr(C, "quarantined"):
-        C.quarantined = C.state.setdefault("quarantined", {})
+    # 逻辑层函数靠模块全局 C 取上下文,register() 之外要手动注入
+    # (此前漏了这行,正式补发路径会因 C=None 崩;dry-run 不调逻辑函数所以没暴露)。
+    logic.C = C
+    # 本脚本只补查主账号;别名指向主账号的子字典(新 state 结构下不能再用顶层键)。
+    C.quarantined = C.main_acct.quarantined
+    C.ME_IDS = set()
 
     tmp = None
     if DRY:
@@ -63,18 +89,23 @@ async def main():
             shutil.copy(os.path.join(BASE, name + ".session"), os.path.join(tmp, name + ".session"))
         C.user_client = TelegramClient(os.path.join(tmp, "relay"), int(relay3.API_ID), str(relay3.API_HASH))
         C.bot_client = TelegramClient(os.path.join(tmp, "bot"), int(relay3.API_ID), str(relay3.API_HASH))
+        C.main_acct.client = C.user_client
 
     await C.user_client.start()
     await C.bot_client.start(bot_token=relay3.BOT_TOKEN)
     me = await C.user_client.get_me()
     C.ME_ID = me.id
+    C.main_acct.me_id = me.id
+    C.ME_IDS = {me.id}
     try:
         C.BOT_PEER = await C.user_client.get_input_entity(relay3.BOT_USERNAME)
+        C.main_acct.bot_peer = C.BOT_PEER
     except Exception:
         pass
     if relay3.HANDOFF_ID:
         try:
             C.HANDOFF_PEER = await C.user_client.get_input_entity(int(relay3.HANDOFF_ID))
+            C.main_acct.handoff_peer = C.HANDOFF_PEER
         except Exception:
             pass
 
@@ -101,7 +132,7 @@ async def main():
                 continue
             if getattr(msg, "action", None) is not None:
                 continue  # 服务消息(置顶通知等)不可转发,跳过
-            if (sender.id, msg.id) in done:
+            if ("main", sender.id, msg.id) in done:
                 continue
             candidates.append((sender, msg))
 
@@ -121,7 +152,7 @@ async def main():
 
     for sender, msg in candidates:
         # 处理前再读一次日志:本脚本运行期间实时转发可能已处理同一条
-        if (sender.id, msg.id) in load_done(relay3.ORIG_RELAY_LOG):
+        if ("main", sender.id, msg.id) in load_done(relay3.ORIG_RELAY_LOG):
             continue
         try:
             is_contact = logic.is_contact_user(sender)
@@ -152,6 +183,11 @@ async def main():
         except Exception as e:
             relay3.log(f"补发失败 user={sender.id} msg={msg.id}: {e!r}")
 
+    # 逻辑层的映射保存是防抖的(0.5 秒合并落盘),退出前补一次确保不丢尾巴
+    try:
+        C.save_json(C.STATE_PATH, C.state)
+    except Exception as e:
+        relay3.log(f"补查结束保存状态失败: {e!r}")
     relay3.log("补查完成")
     await C.user_client.disconnect()
     await C.bot_client.disconnect()
