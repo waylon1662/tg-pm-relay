@@ -31,6 +31,8 @@
 
 ## 安装
 
+> 交互式一键部署向导 `install.py` 正在准备中：届时直接运行 `python3 install.py` 按提示走即可完成部署。在此之前请按下面手动步骤安装。
+
 1. **建话题群**：建一个私有群，开启「话题」功能，把你的机器人拉进群并设为管理员（需要管理话题权限）。
 2. **建机器人**：找 @BotFather 建一个机器人，拿到 token；关闭它的 Group Privacy（`/setprivacy` 设为 Disable），否则它读不到群消息。
 3. **拿 api_id/api_hash**：到 https://my.telegram.org 登录后创建应用，拿到 api_id 和 api_hash。
