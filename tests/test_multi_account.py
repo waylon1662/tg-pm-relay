@@ -1507,6 +1507,142 @@ class TestReportBlock(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已拉黑", self._confirm_text())
 
 
+class FwdFakeClient(FakeClient):
+    """ForwardMessagesRequest 返回带 UpdateMessageID 的 Updates,
+    让 _forward_spam 能取到副本新 ID。"""
+
+    async def __call__(self, request):
+        self.calls.append(("tl", type(request).__name__))
+        if type(request).__name__ == "ForwardMessagesRequest":
+            rid = request.random_id[0]
+            return types.SimpleNamespace(updates=[
+                types.SimpleNamespace(random_id=rid, id=self._nid())])
+        return types.SimpleNamespace(updates=[])
+
+
+class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
+    """拉黑删广告副本 + 提示消息 300 秒自动删(2026-12-06 用户 定):
+    拉黑/举报删副本,放行不删;隔离说明与确认消息处理后 300 秒删。"""
+
+    def setUp(self):
+        self.ctx, self.main, self.alt, self.logs = make_ctx()
+        logic.C = self.ctx
+        self.scheduled = []
+
+        async def _fake_delete_later(client, ids, delay, group_id=None):
+            self.scheduled.append((list(ids), delay, group_id))
+
+        self._orig_delete_later = logic._delete_later
+        logic._delete_later = _fake_delete_later
+        self._orig_del_topic = logic._delete_topic
+
+        async def _fake_del_topic(topic_id, group_id=None):
+            return True
+
+        logic._delete_topic = _fake_del_topic
+
+    def tearDown(self):
+        logic._delete_later = self._orig_delete_later
+        logic._delete_topic = self._orig_del_topic
+
+    async def _flush(self):
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+    def _bot_deletes(self):
+        return [c for c in self.ctx.bot_client.calls if c[0] == "delete_messages"]
+
+    def _seed(self, acct, uid=777):
+        acct.quarantined[str(uid)] = {
+            "name": "广告号", "at": "2026-12-06 10:00", "count": 2,
+            "headers": {str(ALT_GROUP): 4002, str(MAIN_GROUP): 4003},
+            "notices": {str(ALT_GROUP): [4001, 4002], str(MAIN_GROUP): [4003]},
+            "copies": {str(ALT_GROUP): [5001, 5002], str(MAIN_GROUP): [5003]},
+        }
+
+    async def test_quarantine_message_records_copies_and_notices(self):
+        self.alt.client = FwdFakeClient("alt")
+        sender = types.SimpleNamespace(
+            id=777, username="ad", first_name="广告", last_name="", contact=False)
+        msg = types.SimpleNamespace(id=42, text="加群赚钱", media=None, entities=None)
+        ok = await logic.quarantine_message(sender, msg, 5, ["测试"], self.alt)
+        self.assertTrue(ok)
+        q = self.alt.quarantined["777"]
+        self.assertEqual(len(q["copies"][str(ALT_GROUP)]), 1)
+        self.assertEqual(len(q["copies"][str(MAIN_GROUP)]), 1)  # 镜像侧副本也记
+        self.assertEqual(len(q["notices"][str(ALT_GROUP)]), 1)
+        self.assertEqual(len(q["notices"][str(MAIN_GROUP)]), 1)
+        self.assertIn(str(ALT_GROUP), q["headers"])
+
+    async def test_block_deletes_copies_and_schedules_notices(self):
+        self._seed(self.alt)
+        await logic.quarantine_command(33, 777, "/block", self.alt, ALT_GROUP)
+        await self._flush()
+        dels = self._bot_deletes()
+        self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [5003]), dels)
+        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertIn(([4003], 300, MAIN_GROUP), self.scheduled)
+        # 确认消息也排了 300 秒删(在命令所在群)
+        confirm_sched = [s for s in self.scheduled
+                         if s[1] == 300 and s[2] == ALT_GROUP and s[0] != [4001, 4002]]
+        self.assertTrue(confirm_sched)
+        self.assertNotIn("777", self.alt.quarantined)
+        self.assertIn("777", self.alt.blocked)
+
+    async def test_report_deletes_copies(self):
+        self._seed(self.alt)
+        await logic.quarantine_command(33, 777, "/report", self.alt, ALT_GROUP)
+        await self._flush()
+        dels = self._bot_deletes()
+        self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
+        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertNotIn("777", self.alt.quarantined)
+
+    async def test_release_keeps_copies_schedules_notices(self):
+        self._seed(self.alt)
+        orig_ensure = logic.ensure_topic
+
+        async def _fake_ensure(entity, acct=None):
+            return 500
+
+        logic.ensure_topic = _fake_ensure
+        try:
+            await logic.quarantine_command(33, 777, "/release", self.alt, ALT_GROUP)
+        finally:
+            logic.ensure_topic = orig_ensure
+        await self._flush()
+        self.assertEqual(self._bot_deletes(), [])  # 放行不删副本
+        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertIn(([4003], 300, MAIN_GROUP), self.scheduled)
+        self.assertNotIn("777", self.alt.quarantined)
+
+    async def test_do_block_purges_quarantine_and_schedules_confirm(self):
+        self._seed(self.alt)
+        await logic._do_block(777, self.alt, report=False)
+        await self._flush()
+        dels = self._bot_deletes()
+        self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
+        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        sends = [c for c in self.ctx.bot_client.calls if c[0] == "send_message"]
+        self.assertTrue(sends)  # 确认消息发了
+        confirm_sched = [s for s in self.scheduled
+                         if s[1] == 300 and s[2] == ALT_GROUP and s[0] != [4001, 4002]]
+        self.assertTrue(confirm_sched)  # 确认消息排了 300 秒删
+        self.assertNotIn("777", self.alt.quarantined)
+
+    async def test_old_entry_without_copies_tolerated(self):
+        self.alt.quarantined["777"] = {
+            "name": "旧条目", "at": "2026-12-02 10:00", "count": 1,
+            "headers": {str(ALT_GROUP): 4001},
+        }
+        await logic.quarantine_command(33, 777, "/block", self.alt, ALT_GROUP)
+        await self._flush()
+        self.assertEqual(self._bot_deletes(), [])  # 没记副本就不删,不报错
+        self.assertIn(([4001], 300, ALT_GROUP), self.scheduled)  # headers 兜底
+        self.assertIn("777", self.alt.blocked)
+
+
 class KwFakeClient(FakeClient):
     """记录 kwargs 的假客户端:send 返回带 reply_to_top_id 的落点形状
     (引用回复落进话题:reply_to_msg_id=被引消息, top=话题)。"""
