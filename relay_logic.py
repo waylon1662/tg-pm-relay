@@ -826,18 +826,28 @@ async def _do_block(user_id, acct=None, report=False, confirm_group=None):
         reported = await report_user(acct, user_id)
     await block_user(acct, user_id)
     await _block_cleanup(user_id, acct)
+    # 若此人还在隔离名单里(话题内拉黑/信息卡按钮入口):广告副本直接删,
+    # 隔离说明 300 秒后自动删(2026-12-06)
+    qinfo = acct.quarantined.pop(key, None)
+    if qinfo is not None:
+        C.save_json(C.STATE_PATH, C.state)
+        await _delete_entry_copies(qinfo)
+        _schedule_entry_notices(qinfo)
     if report and reported:
         verb = "已举报并拉黑"
     elif report:
         verb = "已拉黑(举报失败)"
     else:
         verb = "已拉黑"
-    await C.bot_client.send_message(
-        int(confirm_group) if confirm_group else int(acct.group_id),
+    confirm_gid = int(confirm_group) if confirm_group else int(acct.group_id)
+    sent = await C.bot_client.send_message(
+        confirm_gid,
         f"🚫 {_acct_note(acct)}{verb} {name}(ID {user_id}),话题已删除\n"
         "对方已拉入 Telegram 官方黑名单,无法再给你发消息。\n"
         f"解除:在任意话题发 /unblock {user_id}",
     )
+    if getattr(sent, "id", None):
+        _schedule_notice_delete(confirm_gid, [sent.id])
     C.log(f"{verb} user={user_id} acct={acct.tag}")
     return name
 
@@ -880,12 +890,55 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay, group_id=None):
-    """延迟删除群消息。指令 1 秒后删;提示留着不删(2026-12-02)。"""
+    """延迟删除群消息。指令 1 秒后删;/topics 列表与机器人提示消息
+    (隔离说明/确认消息)300 秒后删(2026-12-06 用户 定)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(int(group_id) if group_id else _main_group_id(), msg_ids)
     except Exception as e:
         C.log(f"自动删除失败 ids={msg_ids}: {e!r}")
+
+
+NOTICE_DELETE_DELAY = 300  # 机器人提示消息处理后自动删除秒数(2026-12-06)
+
+
+async def _delete_msgs_now(gid, ids):
+    """立即删群消息(广告副本清理用);失败只记日志。"""
+    ids = [int(i) for i in (ids or []) if i]
+    if not ids:
+        return
+    try:
+        await C.bot_client.delete_messages(int(gid), ids)
+    except Exception as e:
+        C.log(f"删除消息失败 gid={gid} ids={ids}: {e!r}")
+
+
+def _schedule_notice_delete(gid, ids):
+    """机器人提示消息 300 秒后自动删(与 /topics 列表同款后台任务;
+    进程重启没删可接受,不做持久化)。"""
+    ids = [int(i) for i in (ids or []) if i]
+    if not ids:
+        return
+    asyncio.create_task(_delete_later(C.bot_client, ids, NOTICE_DELETE_DELAY, int(gid)))
+
+
+async def _delete_entry_copies(info):
+    """删隔离条目里记的广告副本(各群一份);老条目没记 copies 就跳过。"""
+    for gid, ids in (info.get("copies") or {}).items():
+        await _delete_msgs_now(gid, ids)
+
+
+def _schedule_entry_notices(info):
+    """隔离说明消息处理后 300 秒自动删:notices(全部)∪headers(最新一份,
+    兼容老条目只有 headers)。"""
+    seen = {}
+    for gid, ids in (info.get("notices") or {}).items():
+        seen.setdefault(str(gid), set()).update(int(i) for i in ids if i)
+    for gid, mid in (info.get("headers") or {}).items():
+        if mid:
+            seen.setdefault(str(gid), set()).add(int(mid))
+    for gid, ids in seen.items():
+        _schedule_notice_delete(gid, sorted(ids))
 
 
 def _del_cmd(msg):
@@ -1236,17 +1289,36 @@ async def maybe_rename_topic(user, topic_id, acct=None):
     C.save_json(C.STATE_PATH, C.state)
 
 
+def _forwarded_msg_id(result, rid):
+    """从 ForwardMessagesRequest 返回的 Updates 里取新消息 ID:
+    先按 random_id 对 UpdateMessageID,没有再退回任一新消息的 id。"""
+    updates = getattr(result, "updates", []) or []
+    if not isinstance(updates, list):
+        updates = getattr(updates, "updates", []) or []
+    fallback = None
+    for upd in updates:
+        if getattr(upd, "random_id", None) == rid:
+            return getattr(upd, "id", None)
+        msg = getattr(upd, "message", None)
+        if msg is not None and getattr(msg, "id", None):
+            fallback = msg.id
+    return fallback
+
+
 async def _forward_spam(sender, message_id, topic_id, acct=None, group_id=None):
+    """把私聊原消息原生转发进垃圾话题,返回副本的新消息 ID(取不到返回 None)。"""
     acct = _acct_or_main(acct)
-    await acct.client(
+    rid = random.getrandbits(63)
+    result = await acct.client(
         ForwardMessagesRequest(
             from_peer=sender.id,
             id=[message_id],
             to_peer=int(group_id) if group_id else int(acct.group_id),
             top_msg_id=topic_id,
-            random_id=[random.getrandbits(63)],
+            random_id=[rid],
         )
     )
+    return _forwarded_msg_id(result, rid)
 
 
 _LINK_RE = re.compile(r"(https?://|t\.me/|www\.)", re.IGNORECASE)
@@ -1287,7 +1359,8 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     """把疑似广告进隔离复查话题,并记入该账号的 quarantined,附 /block /report /release。
     每账号进自己群的垃圾话题;开启镜像的账号同时镜像一份到 The Lobby 的
     垃圾话题(说明里标注账号),两边按钮都能处理。说明消息的 ID 按群记在
-    quarantined 条目的 headers 里,点按钮后两边一起改「已处理」。
+    quarantined 条目的 headers 里,点按钮后两边一起改「已处理」;全部说明
+    ID 另记 notices、广告副本 ID 记 copies,处理后清理用(2026-12-06)。
     失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
     acct = _acct_or_main(acct)
     key = str(sender.id)
@@ -1318,9 +1391,14 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
         sent = await C.bot_client.send_message(
             int(acct.group_id), header, reply_to=topic_id, buttons=buttons)
         headers = q.setdefault("headers", {})
+        notices = q.setdefault("notices", {})
+        copies = q.setdefault("copies", {})
         if getattr(sent, "id", None):
             headers[str(int(acct.group_id))] = sent.id
-        await _forward_spam(sender, message.id, topic_id, acct, int(acct.group_id))
+            notices.setdefault(str(int(acct.group_id)), []).append(sent.id)
+        copy_id = await _forward_spam(sender, message.id, topic_id, acct, int(acct.group_id))
+        if copy_id:
+            copies.setdefault(str(int(acct.group_id)), []).append(copy_id)
         # 镜像一份到 The Lobby 的垃圾话题(在用暂停时不镜像)
         if _mirror_applies(acct):
             try:
@@ -1329,7 +1407,10 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
                     _main_group_id(), header, reply_to=mtopic, buttons=buttons)
                 if getattr(msent, "id", None):
                     headers[str(_main_group_id())] = msent.id
-                await _forward_spam(sender, message.id, mtopic, acct, _main_group_id())
+                    notices.setdefault(str(_main_group_id()), []).append(msent.id)
+                mcopy_id = await _forward_spam(sender, message.id, mtopic, acct, _main_group_id())
+                if mcopy_id:
+                    copies.setdefault(str(_main_group_id()), []).append(mcopy_id)
             except Exception as e:
                 C.log(f"隔离镜像失败 user={sender.id}: {e!r}")
         C.save_json(C.STATE_PATH, C.state)
@@ -1351,8 +1432,11 @@ async def quarantine_command(topic_id, target_id, cmd, acct=None, group_id=None)
     提示发回命令所在的群(group_id,默认主群)。"""
     gid = int(group_id) if group_id else _main_group_id()
 
-    async def note(msg):
-        await C.bot_client.send_message(gid, msg, reply_to=topic_id)
+    async def note(msg, auto_delete=False):
+        sent = await C.bot_client.send_message(gid, msg, reply_to=topic_id)
+        if auto_delete and getattr(sent, "id", None):
+            _schedule_notice_delete(gid, [sent.id])
+        return sent
 
     key = str(target_id)
     if acct is not None:
@@ -1382,11 +1466,14 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
         except Exception:
             pass
         acct.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        acct.quarantined.pop(key, None)
+        qinfo = acct.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         await block_user(acct, target_id)
         await _block_cleanup(target_id, acct)
-        await note(f"🚫 {tag}已拉黑 {name}(ID {target_id}),之后的消息不再转发")
+        if qinfo is not None:
+            await _delete_entry_copies(qinfo)
+            _schedule_entry_notices(qinfo)
+        await note(f"🚫 {tag}已拉黑 {name}(ID {target_id}),之后的消息不再转发", auto_delete=True)
         C.log(f"隔离话题拉黑 user={target_id} acct={acct.tag}")
     elif cmd == "/unblock":
         if key in acct.blocked:
@@ -1419,9 +1506,12 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
             acct.quarantined[key] = info
             C.save_json(C.STATE_PATH, C.state)
             return
+        # 放行不删广告副本;隔离说明 300 秒后自动删(2026-12-06)
+        _schedule_entry_notices(info)
         await note(
             f"✅ {tag}已放行 {info.get('name', '')}(ID {target_id}),"
-            f"已建正常话题,之后的消息正常中继"
+            f"已建正常话题,之后的消息正常中继",
+            auto_delete=True,
         )
         C.log(f"隔离放行 user={target_id} topic={tid} acct={acct.tag}")
     elif cmd == "/report":
@@ -1436,11 +1526,14 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
         if name == key:
             name = (acct.blocked.get(key) or {}).get("name") or key
         acct.blocked[key] = {"name": name, "at": time.strftime("%Y-%m-%d %H:%M")}
-        acct.quarantined.pop(key, None)
+        qinfo = acct.quarantined.pop(key, None)
         C.save_json(C.STATE_PATH, C.state)
         await block_user(acct, target_id)
         await _block_cleanup(target_id, acct)
-        await note(f"🚫 {tag}已举报并拉黑 {name}(ID {target_id})")
+        if qinfo is not None:
+            await _delete_entry_copies(qinfo)
+            _schedule_entry_notices(qinfo)
+        await note(f"🚫 {tag}已举报并拉黑 {name}(ID {target_id})", auto_delete=True)
         C.log(f"隔离话题举报 user={target_id} acct={acct.tag}")
 
 
