@@ -1361,41 +1361,46 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     垃圾话题(说明里标注账号),两边按钮都能处理。说明消息的 ID 按群记在
     quarantined 条目的 headers 里,点按钮后两边一起改「已处理」;全部说明
     ID 另记 notices、广告副本 ID 记 copies,处理后清理用(2026-12-06)。
+    同一个人只发一次说明+按钮(2026-12-07):已在隔离里的人再发消息,只把
+    副本追加进同一条目,不再重复发说明——选择是按人不是按条消息。
     失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
     acct = _acct_or_main(acct)
     key = str(sender.id)
-    q = acct.quarantined.get(key) or {"name": display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M"), "count": 0}
+    prev = acct.quarantined.get(key)
+    need_header = prev is None or not prev.get("headers")
+    q = prev or {"name": display_name(sender), "at": time.strftime("%Y-%m-%d %H:%M"), "count": 0}
     q["count"] += 1
     q["reasons"] = reasons
     q["sample"] = (getattr(message, "text", None) or "")[:200]
     acct.quarantined[key] = q
     C.save_json(C.STATE_PATH, C.state)
     try:
-        uname = f"@{sender.username}" if getattr(sender, "username", None) else "无"
-        header = (
-            f"🚫 疑似广告(评分 {score})\n"
-            f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
-        )
-        if _multi() and acct.label:
-            header += f"账号:{acct.label}\n"
-        header += (
-            f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
-            "点下面的按钮处理(命令也还能用:/block /report /release <ID>)"
-        )
-        buttons = [[
-            Button.inline("🚫 拉黑", f"q:block:{acct.tag}:{sender.id}".encode()),
-            Button.inline("🚫 拉黑+举报", f"q:report:{acct.tag}:{sender.id}".encode()),
-            Button.inline("✅ 放行", f"q:release:{acct.tag}:{sender.id}".encode()),
-        ]]
-        topic_id = await ensure_spam_topic(acct)
-        sent = await C.bot_client.send_message(
-            int(acct.group_id), header, reply_to=topic_id, buttons=buttons)
         headers = q.setdefault("headers", {})
         notices = q.setdefault("notices", {})
         copies = q.setdefault("copies", {})
-        if getattr(sent, "id", None):
-            headers[str(int(acct.group_id))] = sent.id
-            notices.setdefault(str(int(acct.group_id)), []).append(sent.id)
+        topic_id = await ensure_spam_topic(acct)
+        if need_header:
+            uname = f"@{sender.username}" if getattr(sender, "username", None) else "无"
+            header = (
+                f"🚫 疑似广告(评分 {score})\n"
+                f"👤 {display_name(sender)} {uname} (ID {sender.id})\n"
+            )
+            if _multi() and acct.label:
+                header += f"账号:{acct.label}\n"
+            header += (
+                f"原因:{'、'.join(reasons) if reasons else '纯表情拼字'}\n"
+                "点下面的按钮处理(命令也还能用:/block /report /release <ID>)"
+            )
+            buttons = [[
+                Button.inline("🚫 拉黑", f"q:block:{acct.tag}:{sender.id}".encode()),
+                Button.inline("🚫 拉黑+举报", f"q:report:{acct.tag}:{sender.id}".encode()),
+                Button.inline("✅ 放行", f"q:release:{acct.tag}:{sender.id}".encode()),
+            ]]
+            sent = await C.bot_client.send_message(
+                int(acct.group_id), header, reply_to=topic_id, buttons=buttons)
+            if getattr(sent, "id", None):
+                headers[str(int(acct.group_id))] = sent.id
+                notices.setdefault(str(int(acct.group_id)), []).append(sent.id)
         copy_id = await _forward_spam(sender, message.id, topic_id, acct, int(acct.group_id))
         if copy_id:
             copies.setdefault(str(int(acct.group_id)), []).append(copy_id)
@@ -1403,11 +1408,12 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
         if _mirror_applies(acct):
             try:
                 mtopic = await ensure_spam_topic(C.main_acct)
-                msent = await C.bot_client.send_message(
-                    _main_group_id(), header, reply_to=mtopic, buttons=buttons)
-                if getattr(msent, "id", None):
-                    headers[str(_main_group_id())] = msent.id
-                    notices.setdefault(str(_main_group_id()), []).append(msent.id)
+                if need_header:
+                    msent = await C.bot_client.send_message(
+                        _main_group_id(), header, reply_to=mtopic, buttons=buttons)
+                    if getattr(msent, "id", None):
+                        headers[str(_main_group_id())] = msent.id
+                        notices.setdefault(str(_main_group_id()), []).append(msent.id)
                 mcopy_id = await _forward_spam(sender, message.id, mtopic, acct, _main_group_id())
                 if mcopy_id:
                     copies.setdefault(str(_main_group_id()), []).append(mcopy_id)
