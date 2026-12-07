@@ -1574,6 +1574,25 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(q["notices"][str(MAIN_GROUP)]), 1)
         self.assertIn(str(ALT_GROUP), q["headers"])
 
+    async def test_repeat_message_same_user_posts_no_second_header(self):
+        # 同一个人只发一次说明+按钮(2026-12-07):第二条只追加副本
+        self.alt.client = FwdFakeClient("alt")
+        sender = types.SimpleNamespace(
+            id=777, username="ad", first_name="广告", last_name="", contact=False)
+        msg1 = types.SimpleNamespace(id=42, text="加群赚钱", media=None, entities=None)
+        msg2 = types.SimpleNamespace(id=43, text="再来一条", media=None, entities=None)
+        ok1 = await logic.quarantine_message(sender, msg1, 5, ["测试"], self.alt)
+        ok2 = await logic.quarantine_message(sender, msg2, 1, ["测试"], self.alt)
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        q = self.alt.quarantined["777"]
+        self.assertEqual(q["count"], 2)
+        self.assertEqual(len(q["copies"][str(ALT_GROUP)]), 2)
+        self.assertEqual(len(q["copies"][str(MAIN_GROUP)]), 2)
+        # 说明只发了一次:每边 notices 各 1 条
+        self.assertEqual(len(q["notices"][str(ALT_GROUP)]), 1)
+        self.assertEqual(len(q["notices"][str(MAIN_GROUP)]), 1)
+
     async def test_block_deletes_copies_and_schedules_notices(self):
         self._seed(self.alt)
         await logic.quarantine_command(33, 777, "/block", self.alt, ALT_GROUP)
