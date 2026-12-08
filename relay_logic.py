@@ -827,7 +827,7 @@ async def _do_block(user_id, acct=None, report=False, confirm_group=None):
     await block_user(acct, user_id)
     await _block_cleanup(user_id, acct)
     # 若此人还在隔离名单里(话题内拉黑/信息卡按钮入口):广告副本与
-    # 「疑似广告」说明立即一起删;拉黑确认提示仍 300 秒后自动删(2026-12-08)
+    # 「疑似广告」说明立即一起删;拉黑确认提示 30 秒后自动删(2026-12-08)
     qinfo = acct.quarantined.pop(key, None)
     if qinfo is not None:
         C.save_json(C.STATE_PATH, C.state)
@@ -890,8 +890,8 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay, group_id=None):
-    """延迟删除群消息。指令 1 秒后删;/topics 列表与处理确认提示
-    300 秒后删(2026-12-06 用户 定;隔离说明处理后立即删)。"""
+    """延迟删除群消息。指令 1 秒后删;/topics 列表 300 秒后删,
+    处理确认提示 30 秒后删(2026-12-08 用户 定;隔离说明处理后立即删)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(int(group_id) if group_id else _main_group_id(), msg_ids)
@@ -899,7 +899,7 @@ async def _delete_later(client, msg_ids, delay, group_id=None):
         C.log(f"自动删除失败 ids={msg_ids}: {e!r}")
 
 
-NOTICE_DELETE_DELAY = 300  # 机器人提示消息处理后自动删除秒数(2026-12-06)
+NOTICE_DELETE_DELAY = 30  # 处理确认提示自动删除秒数(2026-12-08)
 
 
 async def _delete_msgs_now(gid, ids):
@@ -914,8 +914,8 @@ async def _delete_msgs_now(gid, ids):
 
 
 def _schedule_notice_delete(gid, ids):
-    """机器人提示消息 300 秒后自动删(与 /topics 列表同款后台任务;
-    进程重启没删可接受,不做持久化)。"""
+    """处理确认提示 30 秒后自动删(后台任务;进程重启没删可接受,
+    不做持久化)。"""
     ids = [int(i) for i in (ids or []) if i]
     if not ids:
         return
@@ -1592,7 +1592,7 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
             C.save_json(C.STATE_PATH, C.state)
             return
         # 放行:隔离消息补转进正常话题,垃圾话题里的副本与说明立即清理;
-        # 确认提示仍 300 秒后自动删(2026-12-08)
+        # 确认提示 30 秒后自动删(2026-12-08)
         done, failed = await _release_backfill(entity, info, tid, acct)
         await _delete_entry_copies(info)
         await _delete_entry_notices(info)
