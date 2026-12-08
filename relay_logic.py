@@ -826,13 +826,13 @@ async def _do_block(user_id, acct=None, report=False, confirm_group=None):
         reported = await report_user(acct, user_id)
     await block_user(acct, user_id)
     await _block_cleanup(user_id, acct)
-    # 若此人还在隔离名单里(话题内拉黑/信息卡按钮入口):广告副本直接删,
-    # 隔离说明 300 秒后自动删(2026-12-06)
+    # 若此人还在隔离名单里(话题内拉黑/信息卡按钮入口):广告副本与
+    # 「疑似广告」说明立即一起删;拉黑确认提示仍 300 秒后自动删(2026-12-08)
     qinfo = acct.quarantined.pop(key, None)
     if qinfo is not None:
         C.save_json(C.STATE_PATH, C.state)
         await _delete_entry_copies(qinfo)
-        _schedule_entry_notices(qinfo)
+        await _delete_entry_notices(qinfo)
     if report and reported:
         verb = "已举报并拉黑"
     elif report:
@@ -890,8 +890,8 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay, group_id=None):
-    """延迟删除群消息。指令 1 秒后删;/topics 列表与机器人提示消息
-    (隔离说明/确认消息)300 秒后删(2026-12-06 用户 定)。"""
+    """延迟删除群消息。指令 1 秒后删;/topics 列表、放行后的隔离说明
+    与确认提示 300 秒后删(2026-12-06 用户 定;拉黑/举报说明立即删)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(int(group_id) if group_id else _main_group_id(), msg_ids)
@@ -928,8 +928,8 @@ async def _delete_entry_copies(info):
         await _delete_msgs_now(gid, ids)
 
 
-def _schedule_entry_notices(info):
-    """隔离说明消息处理后 300 秒自动删:notices(全部)∪headers(最新一份,
+def _entry_notice_ids(info):
+    """隔离说明消息 ID(按群):notices(全部)∪headers(最新一份,
     兼容老条目只有 headers)。"""
     seen = {}
     for gid, ids in (info.get("notices") or {}).items():
@@ -937,8 +937,19 @@ def _schedule_entry_notices(info):
     for gid, mid in (info.get("headers") or {}).items():
         if mid:
             seen.setdefault(str(gid), set()).add(int(mid))
-    for gid, ids in seen.items():
-        _schedule_notice_delete(gid, sorted(ids))
+    return {gid: sorted(ids) for gid, ids in seen.items()}
+
+
+async def _delete_entry_notices(info):
+    """立即删隔离说明消息(拉黑/举报后与广告副本一起清理,2026-12-08)。"""
+    for gid, ids in _entry_notice_ids(info).items():
+        await _delete_msgs_now(gid, ids)
+
+
+def _schedule_entry_notices(info):
+    """隔离说明消息处理后 300 秒自动删(放行时用)。"""
+    for gid, ids in _entry_notice_ids(info).items():
+        _schedule_notice_delete(gid, ids)
 
 
 def _del_cmd(msg):
@@ -1478,7 +1489,7 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
         await _block_cleanup(target_id, acct)
         if qinfo is not None:
             await _delete_entry_copies(qinfo)
-            _schedule_entry_notices(qinfo)
+            await _delete_entry_notices(qinfo)
         await note(f"🚫 {tag}已拉黑 {name}(ID {target_id}),之后的消息不再转发", auto_delete=True)
         C.log(f"隔离话题拉黑 user={target_id} acct={acct.tag}")
     elif cmd == "/unblock":
@@ -1538,7 +1549,7 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
         await _block_cleanup(target_id, acct)
         if qinfo is not None:
             await _delete_entry_copies(qinfo)
-            _schedule_entry_notices(qinfo)
+            await _delete_entry_notices(qinfo)
         await note(f"🚫 {tag}已举报并拉黑 {name}(ID {target_id})", auto_delete=True)
         C.log(f"隔离话题举报 user={target_id} acct={acct.tag}")
 
@@ -1597,26 +1608,28 @@ async def on_bot_callback(event):
         except Exception:
             pass
         return
-    # 把按钮说明改成已处理并去掉按钮,免得重复点;镜像那份一起改。
-    try:
-        msg = await event.get_message()
-        if msg is not None:
-            await C.bot_client.edit_message(
-                gid, msg.id,
-                text=(msg.text or "") + f"\n✔ {label}",
-                buttons=None,
-            )
-            headers.pop(str(gid), None)
-        for ogid, omid in headers.items():
-            try:
-                omsg = await C.bot_client.get_messages(int(ogid), ids=int(omid))
-                otext = (getattr(omsg, "text", None) or "") if omsg else ""
+    # 放行时把按钮说明改成已处理并去掉按钮,免得重复点;镜像那份一起改。
+    # 拉黑/举报时说明已随广告副本立即删除,不再编辑(2026-12-08)。
+    if action == "release":
+        try:
+            msg = await event.get_message()
+            if msg is not None:
                 await C.bot_client.edit_message(
-                    int(ogid), int(omid), text=otext + f"\n✔ {label}", buttons=None)
-            except Exception:
-                pass
-    except Exception as e:
-        C.log(f"按钮说明改已处理失败: {e!r}")
+                    gid, msg.id,
+                    text=(msg.text or "") + f"\n✔ {label}",
+                    buttons=None,
+                )
+                headers.pop(str(gid), None)
+            for ogid, omid in headers.items():
+                try:
+                    omsg = await C.bot_client.get_messages(int(ogid), ids=int(omid))
+                    otext = (getattr(omsg, "text", None) or "") if omsg else ""
+                    await C.bot_client.edit_message(
+                        int(ogid), int(omid), text=otext + f"\n✔ {label}", buttons=None)
+                except Exception:
+                    pass
+        except Exception as e:
+            C.log(f"按钮说明改已处理失败: {e!r}")
     try:
         await event.answer(label)
     except Exception:
