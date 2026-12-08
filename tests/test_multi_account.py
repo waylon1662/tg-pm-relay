@@ -1593,29 +1593,33 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(q["notices"][str(ALT_GROUP)]), 1)
         self.assertEqual(len(q["notices"][str(MAIN_GROUP)]), 1)
 
-    async def test_block_deletes_copies_and_schedules_notices(self):
+    async def test_block_deletes_copies_and_notices_now(self):
         self._seed(self.alt)
         await logic.quarantine_command(33, 777, "/block", self.alt, ALT_GROUP)
         await self._flush()
         dels = self._bot_deletes()
         self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
         self.assertIn(("delete_messages", MAIN_GROUP, [5003]), dels)
-        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
-        self.assertIn(([4003], 300, MAIN_GROUP), self.scheduled)
-        # 确认消息也排了 300 秒删(在命令所在群)
+        self.assertIn(("delete_messages", ALT_GROUP, [4001, 4002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [4003]), dels)
+        self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertNotIn(([4003], 300, MAIN_GROUP), self.scheduled)
+        # 确认消息仍排了 300 秒删(在命令所在群)
         confirm_sched = [s for s in self.scheduled
-                         if s[1] == 300 and s[2] == ALT_GROUP and s[0] != [4001, 4002]]
+                         if s[1] == 300 and s[2] == ALT_GROUP]
         self.assertTrue(confirm_sched)
         self.assertNotIn("777", self.alt.quarantined)
         self.assertIn("777", self.alt.blocked)
 
-    async def test_report_deletes_copies(self):
+    async def test_report_deletes_copies_and_notices_now(self):
         self._seed(self.alt)
         await logic.quarantine_command(33, 777, "/report", self.alt, ALT_GROUP)
         await self._flush()
         dels = self._bot_deletes()
         self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
-        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertIn(("delete_messages", ALT_GROUP, [4001, 4002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [4003]), dels)
+        self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
         self.assertNotIn("777", self.alt.quarantined)
 
     async def test_release_keeps_copies_schedules_notices(self):
@@ -1642,12 +1646,14 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         await self._flush()
         dels = self._bot_deletes()
         self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
-        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertIn(("delete_messages", ALT_GROUP, [4001, 4002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [4003]), dels)
+        self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
         sends = [c for c in self.ctx.bot_client.calls if c[0] == "send_message"]
         self.assertTrue(sends)  # 确认消息发了
         confirm_sched = [s for s in self.scheduled
-                         if s[1] == 300 and s[2] == ALT_GROUP and s[0] != [4001, 4002]]
-        self.assertTrue(confirm_sched)  # 确认消息排了 300 秒删
+                         if s[1] == 300 and s[2] == ALT_GROUP]
+        self.assertTrue(confirm_sched)  # 确认消息仍排了 300 秒删
         self.assertNotIn("777", self.alt.quarantined)
 
     async def test_old_entry_without_copies_tolerated(self):
@@ -1657,8 +1663,10 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         }
         await logic.quarantine_command(33, 777, "/block", self.alt, ALT_GROUP)
         await self._flush()
-        self.assertEqual(self._bot_deletes(), [])  # 没记副本就不删,不报错
-        self.assertIn(([4001], 300, ALT_GROUP), self.scheduled)  # headers 兜底
+        # 没记副本就不删副本;headers 兜底的说明立即删,不排 300 秒
+        self.assertEqual(self._bot_deletes(),
+                         [("delete_messages", ALT_GROUP, [4001])])
+        self.assertNotIn(([4001], 300, ALT_GROUP), self.scheduled)
         self.assertIn("777", self.alt.blocked)
 
 
