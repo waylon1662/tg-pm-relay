@@ -890,8 +890,8 @@ def is_contact_user(user):
 
 
 async def _delete_later(client, msg_ids, delay, group_id=None):
-    """延迟删除群消息。指令 1 秒后删;/topics 列表、放行后的隔离说明
-    与确认提示 300 秒后删(2026-12-06 用户 定;拉黑/举报说明立即删)。"""
+    """延迟删除群消息。指令 1 秒后删;/topics 列表与处理确认提示
+    300 秒后删(2026-12-06 用户 定;隔离说明处理后立即删)。"""
     await asyncio.sleep(delay)
     try:
         await client.delete_messages(int(group_id) if group_id else _main_group_id(), msg_ids)
@@ -941,15 +941,9 @@ def _entry_notice_ids(info):
 
 
 async def _delete_entry_notices(info):
-    """立即删隔离说明消息(拉黑/举报后与广告副本一起清理,2026-12-08)。"""
+    """立即删隔离说明消息(处理后与广告副本一起清理,2026-12-08)。"""
     for gid, ids in _entry_notice_ids(info).items():
         await _delete_msgs_now(gid, ids)
-
-
-def _schedule_entry_notices(info):
-    """隔离说明消息处理后 300 秒自动删(放行时用)。"""
-    for gid, ids in _entry_notice_ids(info).items():
-        _schedule_notice_delete(gid, ids)
 
 
 def _del_cmd(msg):
@@ -1370,8 +1364,8 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     """把疑似广告进隔离复查话题,并记入该账号的 quarantined,附 /block /report /release。
     每账号进自己群的垃圾话题;开启镜像的账号同时镜像一份到 The Lobby 的
     垃圾话题(说明里标注账号),两边按钮都能处理。说明消息的 ID 按群记在
-    quarantined 条目的 headers 里,点按钮后两边一起改「已处理」;全部说明
-    ID 另记 notices、广告副本 ID 记 copies,处理后清理用(2026-12-06)。
+    quarantined 条目的 headers/notices 里,广告副本 ID 记 copies、原私聊
+    ID 记 dm_ids,处理后清理/放行补转用(2026-12-06/08)。
     同一个人只发一次说明+按钮(2026-12-07):已在隔离里的人再发消息,只把
     副本追加进同一条目,不再重复发说明——选择是按人不是按条消息。
     失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
@@ -1383,6 +1377,9 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     q["count"] += 1
     q["reasons"] = reasons
     q["sample"] = (getattr(message, "text", None) or "")[:200]
+    dm_ids = q.setdefault("dm_ids", [])
+    if int(message.id) not in dm_ids:
+        dm_ids.append(int(message.id))
     acct.quarantined[key] = q
     C.save_json(C.STATE_PATH, C.state)
     try:
@@ -1439,6 +1436,77 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     except Exception as e:
         C.log(f"隔离复查失败 user={sender.id}: {e!r}")
         return False
+
+
+async def _release_backfill(entity, info, topic_id, acct):
+    """放行时把隔离期间的消息补转进正常话题,返回 (成功条数, 失败条数)。
+
+    新条目记了原私聊 dm_ids:取原文走正常 post_inbound(+镜像),映射齐全。
+    老条目没记 dm_ids:把垃圾话题里的副本原生转发进正常话题兜底
+    (自己群副本->自己群正常话题,镜像副本->镜像正常话题)。"""
+    dm_ids = []
+    for mid in info.get("dm_ids") or []:
+        try:
+            mid = int(mid)
+        except (TypeError, ValueError):
+            continue
+        if mid not in dm_ids:
+            dm_ids.append(mid)
+    done = failed = 0
+    if dm_ids:
+        try:
+            fetched = await acct.client.get_messages(entity, ids=dm_ids)
+        except Exception as e:
+            C.log(f"放行补转取原消息失败 user={entity.id}: {e!r}")
+            fetched = []
+        msgs = fetched if isinstance(fetched, (list, tuple)) else [fetched]
+        by_id = {int(m.id): m for m in msgs if m is not None and getattr(m, "id", None)}
+        for dm_id in dm_ids:
+            msg = by_id.get(dm_id)
+            if msg is None or getattr(msg, "action", None) is not None \
+                    or getattr(msg, "out", False):
+                failed += 1
+                continue
+            try:
+                await post_inbound(entity, msg, topic_id, acct)
+                await _mirror_inbound(entity, msg, acct)
+                done += 1
+            except Exception as e:
+                failed += 1
+                C.log(f"放行补转失败 user={entity.id} msg={dm_id}: {e!r}")
+        return done, failed
+
+    copies = info.get("copies") or {}
+    targets = [(int(acct.group_id), int(topic_id))]
+    if acct is not C.main_acct and _mirror_applies(acct):
+        try:
+            mtopic = await ensure_topic(entity, acct, mirror=True)
+            targets.append((_main_group_id(), int(mtopic)))
+        except Exception as e:
+            failed += len(copies.get(str(_main_group_id())) or [])
+            C.log(f"放行补转建镜像话题失败 user={entity.id}: {e!r}")
+    for index, (gid, dest_topic) in enumerate(targets):
+        for copy_id in copies.get(str(gid)) or []:
+            try:
+                rid = random.getrandbits(63)
+                result = await C.bot_client(
+                    ForwardMessagesRequest(
+                        from_peer=gid,
+                        id=[int(copy_id)],
+                        to_peer=gid,
+                        top_msg_id=dest_topic,
+                        random_id=[rid],
+                    )
+                )
+                new_id = _forwarded_msg_id(result, rid)
+                if new_id:
+                    C.skip_bot_relay.add((gid, int(new_id)))
+                if index == 0:
+                    done += 1
+            except Exception as e:
+                failed += 1
+                C.log(f"放行补转副本失败 user={entity.id} gid={gid} copy={copy_id}: {e!r}")
+    return done, failed
 
 
 async def quarantine_command(topic_id, target_id, cmd, acct=None, group_id=None):
@@ -1523,14 +1591,18 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
             acct.quarantined[key] = info
             C.save_json(C.STATE_PATH, C.state)
             return
-        # 放行不删广告副本;隔离说明 300 秒后自动删(2026-12-06)
-        _schedule_entry_notices(info)
+        # 放行:隔离消息补转进正常话题,垃圾话题里的副本与说明立即清理;
+        # 确认提示仍 300 秒后自动删(2026-12-08)
+        done, failed = await _release_backfill(entity, info, tid, acct)
+        await _delete_entry_copies(info)
+        await _delete_entry_notices(info)
+        fail_note = f",{failed} 条补转失败(原文还在私聊里)" if failed else ""
         await note(
             f"✅ {tag}已放行 {info.get('name', '')}(ID {target_id}),"
-            f"已建正常话题,之后的消息正常中继",
+            f"已建正常话题并补转 {done} 条隔离消息{fail_note},之后的消息正常中继",
             auto_delete=True,
         )
-        C.log(f"隔离放行 user={target_id} topic={tid} acct={acct.tag}")
+        C.log(f"隔离放行 user={target_id} topic={tid} 补转={done} 失败={failed} acct={acct.tag}")
     elif cmd == "/report":
         # 举报:确认是广告,本地拉黑。不在隔离名单里的人也能举报(直接报 ID)。
         name = key
@@ -1597,8 +1669,7 @@ async def on_bot_callback(event):
     gid = int(getattr(event, "chat_id", None) or _main_group_id())
     topic_id = (C.main_acct.spam_topic if gid == _main_group_id()
                 else getattr(_acct_by_group(gid) or acct, "spam_topic", None))
-    # 先把两边的说明消息 ID 抄下来(quarantine_command 会把条目 pop 掉)
-    headers = dict((acct.quarantined.get(str(uid)) or {}).get("headers") or {})
+    # 说明消息处理后立即删除(拉黑/举报/放行都一样,2026-12-08),不用再改已处理
     try:
         await quarantine_command(topic_id, uid, cmd, acct, gid)
     except Exception as e:
@@ -1608,28 +1679,6 @@ async def on_bot_callback(event):
         except Exception:
             pass
         return
-    # 放行时把按钮说明改成已处理并去掉按钮,免得重复点;镜像那份一起改。
-    # 拉黑/举报时说明已随广告副本立即删除,不再编辑(2026-12-08)。
-    if action == "release":
-        try:
-            msg = await event.get_message()
-            if msg is not None:
-                await C.bot_client.edit_message(
-                    gid, msg.id,
-                    text=(msg.text or "") + f"\n✔ {label}",
-                    buttons=None,
-                )
-                headers.pop(str(gid), None)
-            for ogid, omid in headers.items():
-                try:
-                    omsg = await C.bot_client.get_messages(int(ogid), ids=int(omid))
-                    otext = (getattr(omsg, "text", None) or "") if omsg else ""
-                    await C.bot_client.edit_message(
-                        int(ogid), int(omid), text=otext + f"\n✔ {label}", buttons=None)
-                except Exception:
-                    pass
-        except Exception as e:
-            C.log(f"按钮说明改已处理失败: {e!r}")
     try:
         await event.answer(label)
     except Exception:
