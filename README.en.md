@@ -129,7 +129,7 @@ DMs that hit the ad-score threshold are no longer auto-blocked. They go to a "�
 - **🚫 拉黑+举报 (Block + Report)**: actually report them via Telegram's official report API first, then block (same for the buttons on topic info cards); the ad copies and quarantine notice in the Spam topic are deleted immediately
 - **✅ 放行 (Release)**: false positive — create a normal topic, backfill the quarantined messages into it, delete the copies and notice from the Spam topic immediately, and relay their messages normally from then on
 
-The confirmation prompt auto-deletes after 5 minutes. Only taps from the account owner count. Commands still work: `/block <ID>`, `/report <ID>`, `/release <ID>`, `/unblock <ID>`.
+The confirmation prompt auto-deletes after 30 seconds. Only taps from the account owner count. Commands still work: `/block <ID>`, `/report <ID>`, `/release <ID>`, `/unblock <ID>`.
 
 Score = text score (wordlist in `spam_filter.py`) + behavior signals: a new stranger's first message with a link +2, forwarded message +2, media with a link +1 more, media only +1; a total ≥3 goes to quarantine. Further messages from a quarantined person keep going to the quarantine topic until you handle them. Contacts and people who already have a topic are exempt.
 
