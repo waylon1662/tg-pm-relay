@@ -125,11 +125,11 @@ Type `/` in the chat box to get a command menu with descriptions, or just type t
 
 DMs that hit the ad-score threshold are no longer auto-blocked. They go to a "🗑 垃圾消息" (Spam) quarantine topic with the score and reasons attached, waiting for your review. Each quarantine notice has three buttons — one tap handles it, no commands to remember:
 
-- **🚫 拉黑 (Block)**: confirmed spam, block them
-- **🚫 拉黑+举报 (Block + Report)**: actually report them via Telegram's official report API first, then block (same for the buttons on topic info cards)
-- **✅ 放行 (Release)**: false positive — create a normal topic and relay their messages normally from then on
+- **🚫 拉黑 (Block)**: confirmed spam, block them; the ad copies and quarantine notice in the Spam topic are deleted immediately
+- **🚫 拉黑+举报 (Block + Report)**: actually report them via Telegram's official report API first, then block (same for the buttons on topic info cards); the ad copies and quarantine notice in the Spam topic are deleted immediately
+- **✅ 放行 (Release)**: false positive — create a normal topic, backfill the quarantined messages into it, delete the copies and notice from the Spam topic immediately, and relay their messages normally from then on
 
-After you tap, the notice turns into a "handled" marker and the buttons disappear. Only taps from the account owner count. Commands still work: `/block <ID>`, `/report <ID>`, `/release <ID>`, `/unblock <ID>`.
+The confirmation prompt auto-deletes after 5 minutes. Only taps from the account owner count. Commands still work: `/block <ID>`, `/report <ID>`, `/release <ID>`, `/unblock <ID>`.
 
 Score = text score (wordlist in `spam_filter.py`) + behavior signals: a new stranger's first message with a link +2, forwarded message +2, media with a link +1 more, media only +1; a total ≥3 goes to quarantine. Further messages from a quarantined person keep going to the quarantine topic until you handle them. Contacts and people who already have a topic are exempt.
 
@@ -254,7 +254,7 @@ Forwarding/filtering/command logic lives in `relay_logic.py`, and the filter wor
 | `setup_account.py` | One-click multi-account deploy: create groups / join groups / privacy exceptions (idempotent, safe to re-run) |
 | `check_missed.py` | Backfill check for messages missed during downtime (stop the service first, or `--dry-run` for a read-only preview) |
 | `spam_filter.py` | Spam-filter wordlist and scoring (hot-reloadable) |
-| `tests/` | Offline tests (189 tests, `python -m unittest discover -s tests`; plus 22 wizard tests in `test_install.py`, 211 total) |
+| `tests/` | Offline tests (197 tests, `python -m unittest discover -s tests`; plus 22 wizard tests in `test_install.py`, 219 total) |
 | `DEPLOY-multi-account.md` / `multi-account-presence-design.md` | Multi-account deployment steps and presence-detection design (Chinese) |
 | `state3.json` | Runtime state (topic mappings / blocklist, auto-generated, don't edit by hand) |
 
