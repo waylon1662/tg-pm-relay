@@ -89,6 +89,10 @@ class FakeClient:
         self.calls.append(("get_messages", peer, ids))
         if ids is None:
             return None
+        if isinstance(ids, (list, tuple)):
+            return [types.SimpleNamespace(
+                id=int(i), text=f"假消息{i}", entities=None, media=None,
+                reply_to=None, action=None, out=False) for i in ids]
         return types.SimpleNamespace(
             id=ids, text="假消息", entities=None, media=None, reply_to=None)
 
@@ -1521,8 +1525,8 @@ class FwdFakeClient(FakeClient):
 
 
 class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
-    """拉黑删广告副本 + 提示消息 300 秒自动删(2026-12-06 用户 定):
-    拉黑/举报删副本,放行不删;隔离说明与确认消息处理后 300 秒删。"""
+    """隔离处理后清理(2026-12-06/08 用户 定):拉黑/举报删副本+说明;
+    放行补转隔离消息进正常话题后删副本+说明;确认提示 300 秒删。"""
 
     def setUp(self):
         self.ctx, self.main, self.alt, self.logs = make_ctx()
@@ -1572,6 +1576,7 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(q["copies"][str(MAIN_GROUP)]), 1)  # 镜像侧副本也记
         self.assertEqual(len(q["notices"][str(ALT_GROUP)]), 1)
         self.assertEqual(len(q["notices"][str(MAIN_GROUP)]), 1)
+        self.assertEqual(q["dm_ids"], [42])
         self.assertIn(str(ALT_GROUP), q["headers"])
 
     async def test_repeat_message_same_user_posts_no_second_header(self):
@@ -1622,12 +1627,13 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
         self.assertNotIn("777", self.alt.quarantined)
 
-    async def test_release_keeps_copies_schedules_notices(self):
+    async def test_release_backfills_dm_ids_and_cleans_spam_topic(self):
         self._seed(self.alt)
+        self.alt.quarantined["777"]["dm_ids"] = [42, 43]
         orig_ensure = logic.ensure_topic
 
-        async def _fake_ensure(entity, acct=None):
-            return 500
+        async def _fake_ensure(entity, acct=None, mirror=False):
+            return 600 if mirror else 500
 
         logic.ensure_topic = _fake_ensure
         try:
@@ -1635,9 +1641,45 @@ class TestQuarantineCleanup(unittest.IsolatedAsyncioTestCase):
         finally:
             logic.ensure_topic = orig_ensure
         await self._flush()
-        self.assertEqual(self._bot_deletes(), [])  # 放行不删副本
-        self.assertIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
-        self.assertIn(([4003], 300, MAIN_GROUP), self.scheduled)
+        sends = [c for c in self.ctx.bot_client.calls if c[0] == "send_message"]
+        self.assertIn(("send_message", ALT_GROUP, "假消息42"), sends)
+        self.assertIn(("send_message", ALT_GROUP, "假消息43"), sends)
+        self.assertIn(("send_message", MAIN_GROUP, "假消息42"), sends)
+        self.assertIn(("send_message", MAIN_GROUP, "假消息43"), sends)
+        dels = self._bot_deletes()
+        self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [5003]), dels)
+        self.assertIn(("delete_messages", ALT_GROUP, [4001, 4002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [4003]), dels)
+        self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
+        self.assertNotIn(([4003], 300, MAIN_GROUP), self.scheduled)
+        confirm_sched = [s for s in self.scheduled
+                         if s[1] == 300 and s[2] == ALT_GROUP]
+        self.assertTrue(confirm_sched)
+        self.assertNotIn("777", self.alt.quarantined)
+
+    async def test_release_legacy_entry_forwards_copies_and_cleans(self):
+        self._seed(self.alt)  # 老条目没有 dm_ids,走副本原生转发兜底
+        orig_ensure = logic.ensure_topic
+
+        async def _fake_ensure(entity, acct=None, mirror=False):
+            return 600 if mirror else 500
+
+        logic.ensure_topic = _fake_ensure
+        try:
+            await logic.quarantine_command(33, 777, "/release", self.alt, ALT_GROUP)
+        finally:
+            logic.ensure_topic = orig_ensure
+        await self._flush()
+        forwards = [c for c in self.ctx.bot_client.calls
+                    if c == ("tl", "ForwardMessagesRequest")]
+        self.assertEqual(len(forwards), 3)  # 自己群 2 条 + 镜像 1 条
+        dels = self._bot_deletes()
+        self.assertIn(("delete_messages", ALT_GROUP, [5001, 5002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [5003]), dels)
+        self.assertIn(("delete_messages", ALT_GROUP, [4001, 4002]), dels)
+        self.assertIn(("delete_messages", MAIN_GROUP, [4003]), dels)
+        self.assertNotIn(([4001, 4002], 300, ALT_GROUP), self.scheduled)
         self.assertNotIn("777", self.alt.quarantined)
 
     async def test_do_block_purges_quarantine_and_schedules_confirm(self):
