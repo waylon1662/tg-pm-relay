@@ -4,6 +4,20 @@
 
 This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
 
+## v2026.12.08 (2026-12-08)
+
+### Improvements
+
+- **One quarantine notice per person**: a person entering quarantine gets only one "suspected ad" notice with action buttons; later messages only append copies instead of repeating the choice for every message.
+- **Immediate cleanup after block/report**: after Block or Block + Report, the ad copies and the "suspected ad" notice in the Spam topic are deleted immediately.
+- **Release backfills and cleans up**: after Release, quarantined messages are backfilled into the normal topic (including the main-group mirror topic in multi-account setups), and the copies and notice in the Spam topic are deleted immediately; legacy quarantine entries without original DM records fall back to forwarding the Spam-topic copies.
+- **Faster confirmation cleanup**: Block, Block + Report, and Release confirmation prompts now auto-delete after 30 seconds.
+- **Bilingual docs and license**: README and CHANGELOG are now available in Simplified Chinese and English (Chinese by default), the README layout was polished, and a GPL-3.0 license was added.
+
+### Tests
+
+- Offline tests grew to 219 (197 in `tests/` + 22 in `test_install.py`), covering quarantine cleanup, release backfill, and confirmation-prompt deletion timing.
+
 ## v2026.12.05 (2026-12-05)
 
 ### New
