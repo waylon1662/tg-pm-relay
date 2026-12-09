@@ -2641,7 +2641,7 @@ class ThreadNotFoundBotClient(TopicBotClient):
 
 class TestStrangerVerify(unittest.IsolatedAsyncioTestCase):
     """陌生人人机验证(2026-12-09):最外层第一道门,随机关键词/贴纸通过,
-    超时丢弃,名单按账号隔离;/unverify 取消;删话题失败如实报错;
+    超时丢弃,名单按账号隔离;/unverify 标记待重新验证不删话题;删话题失败如实报错;
     话题不存在报错时重建重试。"""
 
     def setUp(self):
@@ -2801,7 +2801,9 @@ class TestStrangerVerify(unittest.IsolatedAsyncioTestCase):
             logic.ad_score = orig_score
             logic.quarantine_message = orig_quar
 
-    async def test_unverify_clears_and_deletes_topic(self):
+    async def test_unverify_marks_reverify_keeps_topic(self):
+        # /unverify 不删话题:只清记录+标记待重新验证,下次私聊被拦截,
+        # 通过后暂存消息进原话题(不新建)。
         self.main.verified = {"777": {}}
         self.main.initiated = {"777": {}}
         self.main.topics["777"] = 500
@@ -2815,10 +2817,46 @@ class TestStrangerVerify(unittest.IsolatedAsyncioTestCase):
         await logic.execute_command("/unverify", None, 777, 500, self.main, MAIN_GROUP)
         self.assertNotIn("777", self.main.verified)
         self.assertNotIn("777", self.main.initiated)
-        self.assertNotIn("777", self.main.topics)
-        self.assertEqual(deleted, [500])
+        self.assertEqual(self.main.topics["777"], 500)  # 话题保留
+        self.assertEqual(deleted, [])  # 没删话题
+        self.assertIn("777", self.main.reverify)
         texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
-        self.assertTrue(any("已取消验证" in t and "话题已删除" in t for t in texts))
+        self.assertTrue(any("话题保留不删" in t and "会被人机验证拦截" in t
+                            for t in texts))
+        # 下次私聊:已有话题也被最外层拦截,不转发
+        await logic.on_user_incoming(self._event(1, text="测试消息"), self.main)
+        self.assertIn("777", self.main.pending_verify)
+        texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
+        self.assertNotIn("测试消息", texts)
+        # 通过后进原话题 500,不新建话题,标记清除
+        kw = self.main.pending_verify["777"]["keyword"]
+        await logic.on_user_incoming(self._event(2, text=kw), self.main)
+        self.assertEqual(self.main.topics["777"], 500)
+        self.assertNotIn("777", self.main.reverify)
+        self.assertIn("777", self.main.verified)
+        delivered = [c for c in self.bot.calls
+                     if c[0] == "send_message" and c[2] == "测试消息"]
+        self.assertEqual(len(delivered), 1)
+
+    async def test_unverify_contact_intercepted_and_timeout_keeps_mark(self):
+        # 联系人被 /unverify 后同样拦截(方便测试);超时标记保留,
+        # 下次私聊重新发提示继续验证。
+        contact = types.SimpleNamespace(
+            id=888, first_name="联系人", last_name="", username=None,
+            bot=False, contact=True, mutual_contact=True)
+        self.main.topics["888"] = 501
+        await logic.execute_command("/unverify", None, 888, 501, self.main, MAIN_GROUP)
+        self.assertIn("888", self.main.reverify)
+        await logic.on_user_incoming(
+            self._event(1, text="hi", sender=contact), self.main)
+        self.assertIn("888", self.main.pending_verify)  # 联系人也被拦截
+        entry = self.main.pending_verify["888"]
+        entry["at"] -= 601
+        self.assertEqual(logic._expire_pending(self.main), 1)
+        self.assertIn("888", self.main.reverify)  # 超时标记保留
+        await logic.on_user_incoming(
+            self._event(2, text="again", sender=contact), self.main)
+        self.assertIn("888", self.main.pending_verify)  # 重新开始验证
 
     async def test_delete_topic_failure_reported_honestly(self):
         self.main.topics["777"] = 500
