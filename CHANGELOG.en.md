@@ -4,6 +4,18 @@
 
 This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
 
+## v2026.12.09 (2026-12-09)
+
+### Added
+
+- **Stranger human verification (optional, off by default)**: enable with `"stranger_mode": "verify"` in `relay.json`. Verification is the outermost gate (before spam scoring/quarantine): a new stranger's first DM gets a prompt from your own account, and they pass by sending any sticker or replying with the 4-character random keyword in the prompt (monospace, tap to copy); held messages then go through spam scoring, topic creation, forwarding, and mirroring. No verification within `verify_timeout` (default 600s) drops the held messages and voids the keyword. Contacts, people with an existing topic, already-verified people, and people you messaged first are exempt; lists and held messages are isolated per account (multi-account). `verify_keyword` can set a fixed keyword instead of the random one. Send `/unverify` in a topic to cancel verification and delete the topic. The default `"report"` behavior is unchanged. Idea merged from xxzhil/Pm-Relay.
+- **Rebuild-and-retry on missing topic**: when forwarding into a deleted topic raises `MESSAGE_THREAD_NOT_FOUND`, the mapping is invalidated, the topic rebuilt, and the send retried once so the message is not lost (alongside the existing landing check).
+- **Honest topic-deletion errors**: block/unverify confirmations no longer always claim "topic deleted"; failures now say so and suggest checking the bot's "Manage Topics" permission, and no deletion is claimed when there was no topic.
+
+### Tests
+
+- Offline tests grew to 232 (210 in `tests/` + 22 in `test_install.py`), covering the verification gate, random keyword, sticker pass, timeout, exemptions, per-account isolation, `/unverify`, deletion errors, and topic rebuild retry.
+
 ## v2026.12.08 (2026-12-08)
 
 ### Improvements
