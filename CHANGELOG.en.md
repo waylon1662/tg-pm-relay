@@ -4,6 +4,12 @@
 
 This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
 
+## Unreleased
+
+### Improvements
+
+- **`/unverify` no longer deletes the topic**: it only marks the person for re-verification; their next DM is intercepted by the outermost verification gate (existing topics and contacts included, handy for testing), and held messages land in the original topic once they pass. The mark survives a verification timeout, so the next DM starts verification again.
+
 ## v2026.12.09 (2026-12-09)
 
 ### Added
