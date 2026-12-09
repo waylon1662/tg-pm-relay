@@ -2624,6 +2624,238 @@ class TestReactionEditSync(unittest.IsolatedAsyncioTestCase):
         # 机器人不重复贴
         self.assertEqual(len(_sent_reactions(self.ctx.bot_client)), 1)
 
+class ThreadNotFoundBotClient(TopicBotClient):
+    """往死话题发消息直接抛 MESSAGE_THREAD_NOT_FOUND(2026-12-09 兜底形态)。"""
+
+    def __init__(self, name, dead_topics):
+        super().__init__(name)
+        self.dead_topics = set(int(t) for t in dead_topics)
+
+    async def send_message(self, peer, text, **kw):
+        rt = kw.get("reply_to")
+        if rt is not None and int(rt) in self.dead_topics:
+            self.calls.append(("send_message", peer, text))
+            raise RuntimeError("MESSAGE_THREAD_NOT_FOUND")
+        return await super().send_message(peer, text, **kw)
+
+
+class TestStrangerVerify(unittest.IsolatedAsyncioTestCase):
+    """陌生人人机验证(2026-12-09):最外层第一道门,随机关键词/贴纸通过,
+    超时丢弃,名单按账号隔离;/unverify 取消;删话题失败如实报错;
+    话题不存在报错时重建重试。"""
+
+    def setUp(self):
+        self.ctx, self.main, self.alt, self.logs = make_ctx()
+        self.bot = TopicBotClient("bot")
+        self.ctx.bot_client = self.bot
+        self.ctx.stranger_mode = "verify"
+        self.ctx.verify_keyword = ""
+        self.ctx.verify_timeout = 600
+        logic.C = self.ctx
+        self._orig_archive = logic.maybe_archive
+        self._orig_del_topic = logic._delete_topic
+
+        async def _noop_archive(user, acct=None):
+            return None
+
+        logic.maybe_archive = _noop_archive
+        self.sender = types.SimpleNamespace(
+            id=777, first_name="陌生人", last_name="", username=None,
+            bot=False, contact=False, mutual_contact=False)
+
+    def tearDown(self):
+        logic.maybe_archive = self._orig_archive
+        logic._delete_topic = self._orig_del_topic
+
+    def _event(self, mid, text="你好", sticker=False, sender=None):
+        sender = sender or self.sender
+        msg = types.SimpleNamespace(
+            id=mid, text=text, entities=None, media=None, reply_to=None,
+            date=None, fwd_from=None, out=False,
+            sticker=object() if sticker else None)
+
+        class Ev:
+            is_private = True
+            message = msg
+
+            async def get_sender(self):
+                return sender
+
+        return Ev()
+
+    def _prompts(self, acct):
+        return [c for c in acct.client.calls
+                if c[0] == "send_message" and c[1] == 777]
+
+    async def test_verify_outermost_before_quarantine(self):
+        # 广告文案也先验证:不建话题、不进隔离、提示由本号发、带随机词
+        await logic.on_user_incoming(
+            self._event(1, text="免费领红包 加微信 赚钱"), self.main)
+        self.assertNotIn("777", self.main.topics)
+        self.assertNotIn("777", self.main.quarantined)
+        entry = self.main.pending_verify["777"]
+        self.assertEqual(len(entry["keyword"]), 4)
+        prompts = self._prompts(self.main)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(entry["keyword"], prompts[0][2])
+        self.assertIn("表情包", prompts[0][2])
+        self.assertIn("点击关键词可复制", prompts[0][2])
+        # 机器人没给陌生人发任何消息
+        self.assertEqual(
+            [c for c in self.bot.calls if c[0] == "send_message"], [])
+
+    async def test_pass_by_random_keyword_delivers_stash(self):
+        await logic.on_user_incoming(self._event(1, text="你好呀"), self.main)
+        kw = self.main.pending_verify["777"]["keyword"]
+        await logic.on_user_incoming(self._event(2, text="在吗"), self.main)
+        self.assertNotIn("777", self.main.topics)  # 还没通过,继续暂存
+        await logic.on_user_incoming(self._event(3, text=kw), self.main)
+        self.assertIn("777", self.main.verified)
+        self.assertNotIn("777", self.main.pending_verify)
+        self.assertIn("777", self.main.topics)
+        texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
+        self.assertIn("你好呀", texts)
+        self.assertIn("在吗", texts)
+        self.assertNotIn(kw, texts)  # 关键词本身不转发
+
+    async def test_pass_by_sticker(self):
+        await logic.on_user_incoming(self._event(1, text="hi"), self.main)
+        await logic.on_user_incoming(
+            self._event(2, text="", sticker=True), self.main)
+        self.assertIn("777", self.main.verified)
+        self.assertIn("777", self.main.topics)
+
+    async def test_wrong_keyword_does_not_pass(self):
+        await logic.on_user_incoming(self._event(1, text="hi"), self.main)
+        await logic.on_user_incoming(self._event(2, text="zzzz"), self.main)
+        self.assertIn("777", self.main.pending_verify)
+        self.assertNotIn("777", self.main.topics)
+
+    async def test_fixed_keyword_override(self):
+        self.ctx.verify_keyword = "open123"
+        await logic.on_user_incoming(self._event(1, text="hi"), self.main)
+        self.assertEqual(self.main.pending_verify["777"]["keyword"], "open123")
+        await logic.on_user_incoming(self._event(2, text="open123"), self.main)
+        self.assertIn("777", self.main.verified)
+
+    async def test_timeout_discards_and_new_keyword(self):
+        await logic.on_user_incoming(self._event(1, text="hi"), self.main)
+        entry = self.main.pending_verify["777"]
+        old_kw = entry["keyword"]
+        entry["at"] -= 601
+        self.assertEqual(logic._expire_pending(self.main), 1)
+        self.assertNotIn("777", self.main.pending_verify)
+        # 过期后旧词无效,新消息重新开始验证
+        await logic.on_user_incoming(self._event(2, text=old_kw), self.main)
+        self.assertIn("777", self.main.pending_verify)
+        self.assertNotIn("777", self.main.verified)
+
+    async def test_exemptions_and_report_mode(self):
+        contact = types.SimpleNamespace(
+            id=888, first_name="联系人", last_name="", username=None,
+            bot=False, contact=True, mutual_contact=True)
+        await logic.on_user_incoming(
+            self._event(1, sender=contact), self.main)
+        self.assertIn("888", self.main.topics)  # 联系人免验证直达
+        self.main.verified = {"777": {}}
+        await logic.on_user_incoming(self._event(2), self.main)
+        self.assertIn("777", self.main.topics)  # 已验证免验
+        self.ctx.stranger_mode = "report"
+        other = types.SimpleNamespace(
+            id=999, first_name="路人", last_name="", username=None,
+            bot=False, contact=False, mutual_contact=False)
+        await logic.on_user_incoming(self._event(3, sender=other), self.main)
+        self.assertIn("999", self.main.topics)  # report 模式不验证
+        self.assertEqual(getattr(self.main, "pending_verify", {}), {})
+
+    async def test_pending_isolated_per_account(self):
+        await logic.on_user_incoming(self._event(1), self.alt)
+        self.assertIn("777", self.alt.pending_verify)
+        self.assertNotIn("777", getattr(self.main, "pending_verify", {}))
+        kw = self.alt.pending_verify["777"]["keyword"]
+        await logic.on_user_incoming(self._event(2, text=kw), self.alt)
+        self.assertIn("777", self.alt.verified)
+        self.assertIn("777", self.alt.topics)
+        self.assertIn("777", self.alt.mirror_topics)  # 通过后照常镜像主群
+
+    async def test_ad_stash_quarantined_after_pass(self):
+        orig_score = logic.ad_score
+        orig_quar = logic.quarantine_message
+        seen = []
+
+        async def _fake_quar(sender, msg, score, reasons, acct=None):
+            seen.append(msg.id)
+            acct.quarantined[str(sender.id)] = {}
+            return True
+
+        logic.ad_score = lambda t: (99, ["x"])
+        logic.quarantine_message = _fake_quar
+        try:
+            await logic.on_user_incoming(self._event(1, text="广告"), self.main)
+            self.assertEqual(seen, [])  # 验证前不打分不隔离
+            kw = self.main.pending_verify["777"]["keyword"]
+            await logic.on_user_incoming(self._event(2, text=kw), self.main)
+            self.assertEqual(seen, [1])  # 通过后暂存消息走广告打分进隔离
+            self.assertNotIn("777", self.main.topics)
+        finally:
+            logic.ad_score = orig_score
+            logic.quarantine_message = orig_quar
+
+    async def test_unverify_clears_and_deletes_topic(self):
+        self.main.verified = {"777": {}}
+        self.main.initiated = {"777": {}}
+        self.main.topics["777"] = 500
+        deleted = []
+
+        async def _fake_del(topic_id, group_id=None):
+            deleted.append(topic_id)
+            return True
+
+        logic._delete_topic = _fake_del
+        await logic.execute_command("/unverify", None, 777, 500, self.main, MAIN_GROUP)
+        self.assertNotIn("777", self.main.verified)
+        self.assertNotIn("777", self.main.initiated)
+        self.assertNotIn("777", self.main.topics)
+        self.assertEqual(deleted, [500])
+        texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
+        self.assertTrue(any("已取消验证" in t and "话题已删除" in t for t in texts))
+
+    async def test_delete_topic_failure_reported_honestly(self):
+        self.main.topics["777"] = 500
+
+        async def _fail_del(topic_id, group_id=None):
+            return False
+
+        logic._delete_topic = _fail_del
+        await logic._do_block(777, self.main, report=False)
+        texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
+        self.assertTrue(any("话题删除失败" in t for t in texts))
+        self.assertFalse(any("话题已删除" in t for t in texts))
+
+    async def test_block_without_topic_no_delete_claim(self):
+        async def _ok_del(topic_id, group_id=None):
+            return True
+
+        logic._delete_topic = _ok_del
+        await logic._do_block(777, self.main, report=False)
+        texts = [c[2] for c in self.bot.calls if c[0] == "send_message"]
+        self.assertFalse(any("话题已删除" in t for t in texts))
+
+    async def test_post_inbound_thread_not_found_rebuilds(self):
+        bot = ThreadNotFoundBotClient("bot", dead_topics={500})
+        self.ctx.bot_client = bot
+        self.alt.topics["777"] = 500
+        self.alt.verified_topics.add("777")
+        msg = types.SimpleNamespace(
+            id=115, text="233", entities=None, media=None, reply_to=None)
+        await logic.post_inbound(self.sender, msg, 500, self.alt)
+        new_tid = self.alt.topics["777"]
+        self.assertNotEqual(new_tid, 500)
+        texts = [c[2] for c in bot.calls if c[0] == "send_message"]
+        self.assertEqual(texts[-1], "233")  # 重建后重发成功,不丢消息
+
+
+
 
 if __name__ == "__main__":
     unittest.main()
