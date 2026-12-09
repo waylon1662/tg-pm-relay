@@ -15,8 +15,6 @@
   "anti_recall": false,
   "presence_pause": false,
   "mirror_auto_read": false,
-  "stranger_mode": "report",
-  "verify_timeout": 600,
   "accounts": [
     {
       "tag": "main",
