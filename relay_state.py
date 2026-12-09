@@ -40,7 +40,6 @@ import signal
 # 按账号隔离的状态键。spam_topic 是 int/None(每群一个垃圾话题),其余是 dict。
 ACCOUNT_STATE_KEYS = (
     "topics", "blocked", "quarantined", "titles",
-    "verified", "initiated",  # 人机验证:已验证/主动私聊过(2026-12-09)
     "fwd_map", "sent_map", "sync_map", "sync_rev",
     "mirror_topics", "mirror_titles", "mirror_fwd_map", "mirror_sent_map",
     "mirror_sync_map", "mirror_sync_rev",
