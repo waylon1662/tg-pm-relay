@@ -149,6 +149,9 @@ def _make_account(acfg):
         topics=sub["topics"],        # str(user_id) -> topic_id
         blocked=sub["blocked"],      # str(user_id) -> {"name","at"}
         quarantined=sub["quarantined"],
+        verified=sub["verified"],    # 人机验证已通过(2026-12-09)
+        initiated=sub["initiated"],  # 本号主动私聊过,免验证
+        pending_verify={},           # 待验证暂存,仅内存
         titles=sub["titles"],        # str(user_id) -> 话题当前标题,供改名同步
         fwd_map=sub["fwd_map"],      # str(话题消息ID) -> 私聊消息ID
         sent_map=sub["sent_map"],    # str(私聊消息ID) -> 话题消息ID
