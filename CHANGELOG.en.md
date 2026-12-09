@@ -4,7 +4,7 @@
 
 This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
 
-## Unreleased
+## v2026.12.09.1 (2026-12-09)
 
 ### Removed
 
