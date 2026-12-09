@@ -37,7 +37,6 @@ from telethon.tl.types import (
     InputNotifyPeer,
     InputPeerNotifySettings,
     MessageActionTopicCreate,
-    MessageEntityCode,
     MessageMediaWebPage,
     PeerChannel,
     PeerUser,
@@ -102,32 +101,6 @@ def register(ctx):
     # 收到镜像消息后自动标已读,不让大号群出现未读数字角标。默认关。
     # 只标主群镜像话题,不动私聊已读回执(mark_read_on_forward 不受影响)。
     C.mirror_auto_read = _cfg("mirror_auto_read", False) is True
-    # 陌生人人机验证(2026-12-09 合并自 xxzhil/Pm-Relay 的思路,自有实现):
-    # stranger_mode="verify" 时新陌生人首条私聊先验证(最外层,先于广告
-    # 打分/隔离),通过后才进后续流程;默认 "report" 保持原有隔离复查行为。
-    # verify_keyword 可选固定词覆盖:设了用固定词,没设(默认)每次待验证
-    # 生成一个 4 位随机关键词写进提示,对方原样回复或发任意贴纸均可通过;
-    # verify_timeout 秒内不验证暂存消息丢弃、随机词作废。
-    _mode = str(_cfg("stranger_mode", "report") or "report").strip().lower()
-    C.stranger_mode = _mode if _mode in ("verify", "report") else "report"
-    C.verify_keyword = str(_cfg("verify_keyword", "") or "").strip()
-    try:
-        C.verify_timeout = max(10, int(_cfg("verify_timeout", 600) or 600))
-    except Exception:
-        C.verify_timeout = 600
-    # 已验证/主动私聊名单按账号隔离存 state;旧核心(热重载部署)没建字段时
-    # 在这里从 state 子字典挂上,待验证暂存只放内存(挂 acct,热重载不丢)。
-    for _a in C.accounts.values():
-        _sub = None
-        try:
-            _sub = C.state.setdefault("accounts", {}).setdefault(_a.tag, {})
-        except Exception:
-            pass
-        for _k in ("verified", "initiated", "reverify"):
-            if not hasattr(_a, _k):
-                setattr(_a, _k, _sub.setdefault(_k, {}) if isinstance(_sub, dict) else {})
-        if not hasattr(_a, "pending_verify"):
-            _a.pending_verify = {}
     # 镜像侧回复跨群同步(2026-12-05 用户 定案):在大号群镜像话题回复后,
     # 用小号 userbot 身份直接发到小号自己群对应话题(纯内容、无「📤 我:」前缀,
     # 看起来就是 用户 自己在小号群回的);在小号自己群回复则仍由机器人同步
@@ -186,12 +159,6 @@ def register(ctx):
         for _a in C.accounts.values():
             if _a is not C.main_acct and getattr(_a, "mirror_pending", None):
                 asyncio.create_task(_flush_mirror_pending(_a))
-    # 人机验证过期清理:verify 模式才跑,热重载时先取消旧任务。
-    _old_sweep = getattr(ctx, "_verify_sweep_task", None)
-    if _old_sweep is not None:
-        _old_sweep.cancel()
-    ctx._verify_sweep_task = (
-        asyncio.create_task(_verify_sweeper()) if C.stranger_mode == "verify" else None)
     asyncio.create_task(_set_bot_commands())
     # 镜像话题自动标已读:开关开时,启动/热重载后把现有镜像话题全部
     # 标已读一次,清掉已累积的未读角标(幂等,失败只记日志)。
@@ -488,7 +455,6 @@ BOT_COMMANDS = [
     ("unblock", "解除拉黑:/unblock [ID]"),
     ("blocklist", "查看拉黑名单"),
     ("report", "举报并拉黑当前话题的对方"),
-    ("unverify", "取消验证:对方下次私聊将被拦截重新验证,不删话题"),
     ("release", "放行被隔离的人:/release <ID>(隔离话题里用)"),
     ("reload", "热重载逻辑层"),
     ("topics", "列出所有话题和直达链接"),
@@ -833,8 +799,6 @@ async def _block_cleanup(user_id, acct=None):
     acct.titles.pop(key, None)
     mtid = getattr(acct, "mirror_topics", {}).pop(key, None)
     getattr(acct, "mirror_titles", {}).pop(key, None)
-    _reverify_state(acct).pop(key, None)
-    _verify_state(acct)[2].pop(key, None)
     C.save_json(C.STATE_PATH, C.state)
     ok = True
     if tid:
@@ -2970,7 +2934,6 @@ async def handle_dm_command(msg, text, from_topic_id, acct=None, group_id=None):
                     C.log(f"/dm 镜像副本失败 user={entity.id}: {e!r}")
     except Exception:
         pass
-    _mark_initiated(acct, entity.id)
     C.log(f"主动私聊 user={entity.id} topic={topic_id} msg={getattr(sent, 'id', '?')} acct={acct.tag}")
     await note(f"✅ 已发给 {display_name(entity)},去他的话题里继续聊")
 
@@ -3079,25 +3042,6 @@ async def execute_command(cmd, arg, user_id, topic_id, acct=None, group_id=None)
             C.log(f"解除拉黑 user={user_id} acct={acct.tag}")
         else:
             await note("ℹ️ 这个人不在拉黑名单里")
-    elif cmd == "/unverify":
-        # 取消验证(2026-12-09 改):只清已验证/主动私聊记录并标记待重新
-        # 验证,话题和映射保留、不删话题(拿来测试验证拦截用)。对方下次
-        # 私聊即使已有话题/是联系人,也先被最外层人机验证拦截,通过后
-        # 暂存消息转发进原话题。确认发回本话题,30 秒后自动删。
-        verified, initiated, pending = _verify_state(acct)
-        verified.pop(key, None)
-        initiated.pop(key, None)
-        pending.pop(key, None)
-        _reverify_state(acct)[key] = {"at": time.strftime("%Y-%m-%d %H:%M")}
-        C.save_json(C.STATE_PATH, C.state)
-        sent = await note(
-            f"🔐 {_acct_note(acct)}已标记重新验证(ID {user_id}),话题保留不删;"
-            "对方下次私聊会被人机验证拦截,通过后消息进本话题"
-            "(联系人也会被拦截,方便测试)"
-        )
-        if getattr(sent, "id", None):
-            _schedule_notice_delete(gid, [sent.id])
-        C.log(f"取消验证(待重新验证) user={user_id} acct={acct.tag}")
 
 
 # ---------- siy 开话题(2026-12-02 移植自 xxzhil/Pm-Relay) ----------
@@ -3303,13 +3247,6 @@ async def on_user_outgoing(event, acct=None):
     中继群话题里的正常回复由机器人侧处理,这里只认回复 siy。"""
     acct = _acct_or_main(acct)
     if event.is_private:
-        # 本号主动私聊过的人免验证:延迟判定,等脚本自己的发送
-        # (验证提示/话题回复)先记入映射,剩下的才是本人手动发的。
-        peer_id = getattr(getattr(event.message, "peer_id", None), "user_id", None)
-        if peer_id and peer_id != C.BOT_ID and peer_id not in C.ME_IDS \
-                and peer_id not in C.IGNORE_IDS and not is_replay(event.message):
-            asyncio.create_task(
-                _initiated_outgoing_check(acct, int(peer_id), int(event.message.id)))
         # presence_pause 关时不记在用信号(2026-12-05 用户 改定案:全部镜像)
         if (getattr(C, "presence_pause", False) and _mirror_enabled(acct)
                 and not is_replay(event.message)):
@@ -3323,22 +3260,6 @@ async def on_user_outgoing(event, acct=None):
     text = (event.message.text or "").strip()
     if getattr(C, "siy_enabled", True) and text.lower() == "siy":
         await handle_reply_siy(event, acct)
-
-
-async def _initiated_outgoing_check(acct, peer_id, msg_id):
-    """私聊出站延迟判定(人机验证免验名单):脚本自己发的(验证提示/
-    话题回复//dm)都已记入 relay_sent_ids 或 sent_map,不算主动私聊;
-    都不是,说明是本人在其他设备手动发的,记 initiated 免验证。"""
-    await asyncio.sleep(3)
-    if msg_id in getattr(acct, "relay_sent_ids", set()):
-        return
-    if str(msg_id) in acct.sent_map or str(msg_id) in getattr(acct, "mirror_sent_map", {}):
-        return
-    _v, _i, pending = _verify_state(acct)
-    entry = pending.get(str(peer_id))
-    if entry is not None and entry.get("prompt_id") == msg_id:
-        return
-    _mark_initiated(acct, peer_id)
 
 
 async def _presence_outgoing_check(acct, msg_id):
@@ -3622,108 +3543,8 @@ async def handle_topics_command(topic_id, group_id=None):
 
 # ---------- 事件 ----------
 
-# ---------- 陌生人人机验证(2026-12-09 合并自 xxzhil/Pm-Relay 思路) ----------
-# stranger_mode="verify" 时验证是最外层第一道门:新陌生人(非联系人/
-# 无已有话题/未验证/本号未主动私聊过)首条私聊先不建话题、不转发、
-# 不跑广告打分,本号发验证提示(机器人不能主动私聊陌生人,只能本号发),
-# 对方发任意贴纸或原样回复本次随机关键词才通过;通过后暂存消息再走
-# 后续流程(广告打分/隔离/建话题转发/镜像)。verify_timeout(默认 600 秒)
-# 内不验证,暂存消息丢弃、随机词作废。名单与暂存按账号隔离。
-
-_VERIFY_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"  # 去掉易混的 i/l/o/0/1
-_VERIFY_STASH_CAP = 20
-
-
-def _random_keyword():
-    return "".join(random.choice(_VERIFY_ALPHABET) for _ in range(4))
-
-
-def _verify_state(acct):
-    """取账号的验证状态(旧核心/测试夹具没建字段时现场补)。"""
-    if not hasattr(acct, "verified"):
-        acct.verified = {}
-    if not hasattr(acct, "initiated"):
-        acct.initiated = {}
-    if not hasattr(acct, "pending_verify"):
-        acct.pending_verify = {}
-    return acct.verified, acct.initiated, acct.pending_verify
-
-
-def _reverify_state(acct):
-    """待重新验证名单(/unverify 标记,持久化在 state,按账号隔离)。
-    名单里的人下次私聊即使已有话题/是联系人也先被验证拦截;
-    超时不验证标记保留,下次再来继续验证;通过或本号主动私聊后清除。"""
-    if not hasattr(acct, "reverify"):
-        acct.reverify = {}
-    return acct.reverify
-
-
-def _mark_initiated(acct, user_id):
-    """记「本号主动私聊过」:之后对方回复免验证(顺带清待重新验证标记)。"""
-    _v, initiated, _p = _verify_state(acct)
-    key = str(user_id)
-    changed = _reverify_state(acct).pop(key, None) is not None
-    if key not in initiated:
-        initiated[key] = {"at": time.strftime("%Y-%m-%d %H:%M")}
-        changed = True
-    if changed:
-        C.save_json(C.STATE_PATH, C.state)
-
-
-def _is_sticker(msg):
-    if getattr(msg, "sticker", None) is not None:
-        return True
-    media = getattr(msg, "media", None)
-    doc = getattr(media, "document", None)
-    for attr in getattr(doc, "attributes", None) or []:
-        if type(attr).__name__ == "DocumentAttributeSticker":
-            return True
-    return False
-
-
-def _verify_needed(acct, sender, is_self, is_contact):
-    if getattr(C, "stranger_mode", "report") != "verify":
-        return False
-    if is_self:
-        return False
-    key = str(sender.id)
-    # /unverify 标记待重新验证:已有话题/联系人也拦截(2026-12-09 改,
-    # 不删话题、拿来测试);通过后暂存消息进原话题。
-    if key in _reverify_state(acct):
-        return True
-    if is_contact:
-        return False
-    if key in acct.topics:
-        return False
-    verified, initiated, _p = _verify_state(acct)
-    return key not in verified and key not in initiated
-
-
-def _expire_pending(acct, now=None):
-    """清掉超时的待验证(暂存丢弃、随机词作废;待重新验证标记保留,
-    下次私聊重新发提示继续验证),返回清掉的条数。"""
-    _v, _i, pending = _verify_state(acct)
-    now = time.time() if now is None else now
-    timeout = getattr(C, "verify_timeout", 600)
-    dead = [k for k, e in pending.items() if now - e.get("at", now) > timeout]
-    for k in dead:
-        entry = pending.pop(k)
-        C.log(f"人机验证超时丢弃 user={k} 暂存={len(entry.get('msgs', []))} acct={acct.tag}")
-    return len(dead)
-
-
-async def _verify_sweeper():
-    while True:
-        await asyncio.sleep(30)
-        for acct in list(C.accounts.values()):
-            try:
-                _expire_pending(acct)
-            except Exception as e:
-                C.log(f"人机验证过期清理失败 acct={acct.tag}: {e!r}")
-
-
 async def _handle_inbound_message(sender, msg, acct, is_self, is_contact):
-    """验证之后(或 report 模式)的后续流程:广告打分/隔离 -> 建话题转发 -> 镜像。"""
+    """入站后续流程:广告打分/隔离 -> 建话题转发 -> 镜像。"""
     key = str(sender.id)
     # 广告隔离复查:联系人/已有话题免检(按账号判断);已被隔离的发信人直接进隔离复查。
     # 新陌生人首条消息再叠加行为信号分(带链接/转发/媒体带链接)。
@@ -3759,80 +3580,6 @@ async def _handle_inbound_message(sender, msg, acct, is_self, is_contact):
         C.log(f"发话题失败 user={getattr(sender, 'id', '?')} acct={acct.tag}: {e!r}")
 
 
-async def _pass_verification(sender, acct, entry):
-    """验证通过:记已验证、提示改成通过、暂存消息按顺序走后续流程。"""
-    verified, _i, _p = _verify_state(acct)
-    verified[str(sender.id)] = {"at": time.strftime("%Y-%m-%d %H:%M")}
-    _reverify_state(acct).pop(str(sender.id), None)
-    C.save_json(C.STATE_PATH, C.state)
-    C.log(f"人机验证通过 user={sender.id} 暂存={len(entry.get('msgs', []))} acct={acct.tag}")
-    if entry.get("prompt_id"):
-        try:
-            await acct.client.edit_message(
-                sender.id, entry["prompt_id"], text="✅ 验证通过。")
-        except Exception:
-            pass
-    for msg in entry.get("msgs", []):
-        await _handle_inbound_message(sender, msg, acct, False, bool(entry.get("is_contact")))
-
-
-async def _verify_gate(sender, msg, acct, is_contact=False):
-    """验证门:返回 True 表示已接管(暂存/通过),False 表示提示发不出去,
-    调用方按正常流程处理不丢消息。"""
-    _v, _i, pending = _verify_state(acct)
-    key = str(sender.id)
-    _expire_pending(acct)
-    entry = pending.get(key)
-    if entry is not None:
-        kw = entry.get("keyword") or ""
-        if _is_sticker(msg) or (kw and (msg.text or "").strip() == kw):
-            pending.pop(key, None)
-            await _pass_verification(sender, acct, entry)
-            return True
-        if len(entry["msgs"]) < _VERIFY_STASH_CAP:
-            entry["msgs"].append(msg)
-        else:
-            C.log(f"人机验证暂存已满,丢弃 user={sender.id} msg={msg.id} acct={acct.tag}")
-        await maybe_archive(sender, acct)
-        return True
-    keyword = getattr(C, "verify_keyword", "") or _random_keyword()
-    timeout = getattr(C, "verify_timeout", 600)
-    mins = timeout // 60
-    limit = f"{mins} 分钟" if mins and timeout % 60 == 0 else f"{timeout} 秒"
-    entry = {"msgs": [msg], "at": time.time(), "keyword": keyword,
-             "prompt_id": None, "is_contact": bool(is_contact)}
-    pending[key] = entry
-    text = (
-        "你好，我是私聊助手。\n"
-        "陌生人私聊需要先验证你是真人。\n"
-        f"请发任意一张表情包，或回复 {keyword} 完成验证（点击关键词可复制）。\n"
-        f"{limit}内不验证，这条消息会被直接丢掉。"
-    )
-    # 关键词用等宽/代码格式:官方客户端点一下即复制(2026-12-09 用户 定)。
-    # 实体 offset 按 UTF-16 码元计(Telegram 规范)。
-    _prefix = text[:text.index(keyword)]
-    _offset = len(_prefix.encode("utf-16-le")) // 2
-    try:
-        try:
-            sent = await acct.client.send_message(
-                sender.id, text,
-                formatting_entities=[MessageEntityCode(
-                    offset=_offset, length=len(keyword))])
-        except Exception:
-            sent = await acct.client.send_message(sender.id, text)
-    except Exception as e:
-        pending.pop(key, None)
-        C.log(f"验证提示发送失败,按正常流程转发 user={sender.id} acct={acct.tag}: {e!r}")
-        return False
-    entry["prompt_id"] = getattr(sent, "id", None)
-    _rs = getattr(acct, "relay_sent_ids", None)
-    if _rs is not None and entry["prompt_id"]:
-        _rs.add(int(entry["prompt_id"]))
-    C.log(f"人机验证开始 user={sender.id} acct={acct.tag}")
-    await maybe_archive(sender, acct)
-    return True
-
-
 async def on_user_incoming(event, acct=None):
     acct = _acct_or_main(acct)
     if not event.is_private:
@@ -3859,11 +3606,6 @@ async def on_user_incoming(event, acct=None):
     if is_replay(event.message):
         C.log(f"跳过重放的旧私聊 user={sender.id} msg={event.message.id}")
         return
-    # 人机验证最外层(2026-12-09 用户 定):新陌生人先验证,通过后才进
-    # 广告打分/隔离/转发;广告号没通过连隔离话题都不进。
-    if _verify_needed(acct, sender, is_self, is_contact):
-        if await _verify_gate(sender, event.message, acct, is_contact):
-            return
     await _handle_inbound_message(sender, event.message, acct, is_self, is_contact)
 
 
@@ -3991,7 +3733,7 @@ async def on_bot_incoming(event):
     media = getattr(msg, "media", None)
     if isinstance(media, MessageMediaWebPage):
         media = None
-    if not media and cmd in ("/block", "/unblock", "/blocklist", "/report", "/unverify"):
+    if not media and cmd in ("/block", "/unblock", "/blocklist", "/report"):
         _del_cmd(msg)
         await execute_command(cmd, arg, user_id, int(topic_id), acct, gid)
         return
