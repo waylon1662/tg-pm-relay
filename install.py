@@ -125,7 +125,7 @@ def build_relay_config(group_id, bot_id, bot_username, extra_accounts=None):
     """生成 relay.json 内容(单账号默认,多账号条目由 extra_accounts 追加)。
 
     新开关用仓库默认值:anti_recall=false、presence_pause=false、
-    mirror_auto_read=false、stranger_mode=report(人机验证默认关)。
+    mirror_auto_read=false。
     """
     accounts = [build_account_entry("main", "relay", is_main=True)]
     accounts.extend(extra_accounts or [])
@@ -145,8 +145,6 @@ def build_relay_config(group_id, bot_id, bot_username, extra_accounts=None):
         "anti_recall": False,
         "presence_pause": False,
         "mirror_auto_read": False,
-        "stranger_mode": "report",
-        "verify_timeout": 600,
         "accounts": accounts,
     }
 
