@@ -8,7 +8,19 @@ This file records the changes in every tg-pm-relay release, newest first. Change
 
 ### Fixed
 
-- **Fixed "muted people get no push when they @/reply in groups" (group mention reminders)**: the bug — when the script archives a non-contact's DM it also permanently mutes *the person*, and Telegram mutes per person: a muted person gets no push for @s or replies in any group. Telegram has no "mute DMs but not group mentions" switch (nor an "archive-chat mute" switch on iOS). The fix — the userbot watches group messages: when a muted person @s you or replies to one of your messages, the bot posts a reminder in a new "🔔 群提醒" (Group Reminders) topic in the main group — who, which group, reply or @, a quote of the message, and a "查看原消息" (View original) button that jumps to the group message. It covers all muted people (the list is rebuilt at startup by scanning archived chats and extended whenever a DM is archived+muted; anyone you manually unmute drops out at the next scan); only muted people trigger it, so there are no duplicates, and each message reminds only once. Pure local script detection, no AI, no tokens, about 2–5 seconds of delay. The reminder topic is deliberately not muted (otherwise the reminders themselves would never push) and is not in the DM routing map, so replying in it never sends a DM to anyone.
+**Bug: muted people get no push when they @/reply in groups**
+
+- Archiving a stranger's DM also permanently mutes *the person*
+- Telegram mutes per person: a muted person gets no push for @s or replies in any group
+- Telegram has no "mute DMs but not group mentions" switch
+
+**Fix: group mention reminders**
+
+- When a muted person @s you or replies to you in a group, the bot posts a reminder in the "🔔 群提醒" (Group Reminders) topic
+- The reminder shows who, which group, reply or @, a quote, and a "查看原消息" (View original) button that jumps to the message
+- Covers all muted people (list rebuilt at startup, extended on archive+mute); only muted people trigger it, no duplicates
+- Pure local script detection, no AI, no tokens, about 2–5 seconds of delay
+- The reminder topic is deliberately not muted and not in the DM routing map
 
 ### Tests
 
