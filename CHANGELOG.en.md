@@ -4,6 +4,16 @@
 
 This file records the changes in every tg-pm-relay release, newest first. Changes to switch defaults are called out separately.
 
+## v2026.12.11 (2026-12-11)
+
+### Fixed
+
+- **Fixed "muted people get no push when they @/reply in groups" (group mention reminders)**: the bug — when the script archives a non-contact's DM it also permanently mutes *the person*, and Telegram mutes per person: a muted person gets no push for @s or replies in any group. Telegram has no "mute DMs but not group mentions" switch (nor an "archive-chat mute" switch on iOS). The fix — the userbot watches group messages: when a muted person @s you or replies to one of your messages, the bot posts a reminder in a new "🔔 群提醒" (Group Reminders) topic in the main group — who, which group, reply or @, a quote of the message, and a "查看原消息" (View original) button that jumps to the group message. It covers all muted people (the list is rebuilt at startup by scanning archived chats and extended whenever a DM is archived+muted; anyone you manually unmute drops out at the next scan); only muted people trigger it, so there are no duplicates, and each message reminds only once. Pure local script detection, no AI, no tokens, about 2–5 seconds of delay. The reminder topic is deliberately not muted (otherwise the reminders themselves would never push) and is not in the DM routing map, so replying in it never sends a DM to anyone.
+
+### Tests
+
+- Offline tests up to 257 (`tests/` 235 + `test_install.py` 22), covering group-reminder @/reply detection, muted-list gating, reminder text and jump links, reminder-topic routing isolation, and muted-list scanning and recording.
+
 ## v2026.12.09.1 (2026-12-09)
 
 ### Removed

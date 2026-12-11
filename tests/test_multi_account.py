@@ -512,9 +512,9 @@ class TestAsyncRouting(unittest.IsolatedAsyncioTestCase):
         finally:
             logic._update_loop, logic._set_bot_commands = orig_loop, orig_cmds
             logic._cfg = orig_cfg
-        # 每账号 7 个 userbot handler + 机器人 4 个
-        self.assertEqual(len(handlers), 7 * 2 + 4)
-        self.assertEqual(len(self.main.client.handlers), 7)
+        # 每账号 7 个 userbot handler + 机器人 4 个 + 主账号 1 个群提醒 handler
+        self.assertEqual(len(handlers), 7 * 2 + 4 + 1)
+        self.assertEqual(len(self.main.client.handlers), 8)
         self.assertEqual(len(self.alt.client.handlers), 7)
         self.assertEqual(len(self.ctx.bot_client.handlers), 4)
         # 热重载移除路径:返回的 (client, cb) 必须能逐个摘掉

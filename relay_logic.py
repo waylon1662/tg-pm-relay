@@ -37,6 +37,8 @@ from telethon.tl.types import (
     InputNotifyPeer,
     InputPeerNotifySettings,
     MessageActionTopicCreate,
+    MessageEntityMention,
+    MessageEntityMentionName,
     MessageMediaWebPage,
     PeerChannel,
     PeerUser,
@@ -140,6 +142,18 @@ def register(ctx):
         (ctx.bot_client, on_bot_edited),
         (ctx.bot_client, on_bot_deleted),
     ]
+    # 群提醒(2026-12-11 用户 定,全量版):只在主账号上监听群消息。
+    _muted_ids()  # 从 state 读入被静音名单(没有则空集),启动扫描随后重建
+    if getattr(C, "_reminder_sent", None) is None:
+        C._reminder_sent = set()
+    _gcb = functools.partial(on_group_reminder, acct=C.main_acct)
+    C.main_acct.client.add_event_handler(_gcb, events.NewMessage(incoming=True))
+    handlers.append((C.main_acct.client, _gcb))
+    # 群提醒初始化(后台任务):用户名、静音名单、提醒话题;失败下次重载再试。
+    if not getattr(C, "_reminder_init_done", False) and not getattr(
+            C, "_reminder_init_running", False):
+        C._reminder_init_running = True
+        asyncio.create_task(_group_reminder_init())
     old_task = getattr(ctx, "_update_task", None)
     if old_task is not None:
         old_task.cancel()
@@ -993,8 +1007,273 @@ async def maybe_archive(user, acct=None):
             )
         )
         C.log(f"已静音归档私聊 user={user.id}")
+        # 群提醒(2026-12-11):静音成功即进被静音名单,群里 @/回复的提醒门控用它
+        try:
+            _muted_ids().add(int(user.id))
+            _muted_ids_save()
+        except Exception:
+            pass
     except Exception as e:
         C.log(f"静音失败 user={user.id}: {e!r}")
+
+
+# ---------- 群提醒(2026-12-11 用户 定,全量版) ----------
+# 背景:maybe_archive 把非联系人私聊归档时顺手永久静音,Telegram 静音按人算,
+# 被静音的人在群里 @ 用户 / 回复 用户 也不会推送(2026-12-11 实测实例)。
+# 做法:userbot 在主账号所在的群里实时监听,被静音的人 @ 用户 或回复 用户 时,
+# 机器人在 The Lobby「🔔 群提醒」话题里推一条带跳转链接的提醒。
+# 纯 Telethon 逻辑,不调 AI、不耗 token;延迟约 2-5 秒(实时事件,非轮询)。
+# 注意:提醒话题不能静音(提醒要正常推送);话题只发提醒,不做双向回复同步。
+
+REMINDER_TOPIC_TITLE = "🔔 群提醒"
+_REMINDER_SNIPPET_LIMIT = 200
+
+
+def _muted_ids():
+    """被静音名单(内存 set):maybe_archive 静音过的人 + 启动扫描重建的集合。
+    只含 user id,不含群/频道;主账号 v1。"""
+    ids = getattr(C, "muted_ids", None)
+    if ids is None:
+        ids = set()
+        try:
+            for v in (C.state.get("muted_ids") or []):
+                ids.add(int(v))
+        except Exception:
+            pass
+        C.muted_ids = ids
+    return ids
+
+
+def _muted_ids_save():
+    try:
+        C.state["muted_ids"] = sorted(_muted_ids())
+    except Exception:
+        pass
+    _save_state_soon()
+
+
+async def _rebuild_muted_ids():
+    """启动时扫一次已归档聊天,重建被静音名单(mute_archived.py 的读法:
+    iter_dialogs(folder=1),notify_settings.mute_until 在未来)。
+    只含 user 对话;手动取消静音的人在这里掉出名单。失败不影响中继。"""
+    try:
+        acct = C.main_acct
+        now = datetime.datetime.now(datetime.timezone.utc)
+        found = set()
+        async for d in acct.client.iter_dialogs(folder=1):
+            try:
+                if not getattr(d, "is_user", False):
+                    continue
+                ns = getattr(getattr(d, "dialog", None), "notify_settings", None)
+                mu = getattr(ns, "mute_until", None) if ns else None
+                if mu and mu > now:
+                    uid = int(getattr(d, "id", 0) or 0)
+                    if uid and uid not in C.ME_IDS and uid != C.BOT_ID:
+                        found.add(uid)
+            except Exception:
+                continue
+        C.muted_ids = found
+        _muted_ids_save()
+        C.log(f"群提醒:静音名单已重建,共 {len(found)} 人(已归档+已静音)")
+        return found
+    except Exception as e:
+        C.log(f"群提醒:静音名单扫描失败(用已有名单继续): {e!r}")
+        return _muted_ids()
+
+
+async def ensure_reminder_topic():
+    """The Lobby 里的「🔔 群提醒」话题:群提醒的落点。
+    只记在 state['reminder_topic'] 里,不进任何账号的 topics 映射,
+    所以话题里的消息不会路由到任何人私聊(见 _topic_owner)。
+    注意:这个话题不能静音——提醒要正常推送。"""
+    async with C.topic_lock:
+        topic_id = C.state.get("reminder_topic")
+        if topic_id:
+            if await _topic_alive(int(topic_id), _main_group_id()):
+                return int(topic_id)
+            C.log(f"群提醒话题已失效 topic={topic_id},重建")
+        topic_id = await _create_forum_topic(REMINDER_TOPIC_TITLE, _main_group_id())
+        C.state["reminder_topic"] = int(topic_id)
+        C.save_json(C.STATE_PATH, C.state)
+        header = (
+            "🔔 群提醒\n"
+            "被脚本静音的人(陌生人私聊自动归档静音)在群里 @ 你或回复你时,"
+            "Telegram 本来不会推送,这里会代你提醒一条。\n"
+            "点「查看原消息」跳去原群那条消息,在原群里回复。\n"
+            "这个话题只发提醒,不用在这里回复(不会发给对方)。"
+        )
+        await C.bot_client.send_message(_main_group_id(), header, reply_to=int(topic_id))
+        C.log(f"新建群提醒话题 topic={topic_id} group={_main_group_id()}")
+        return int(topic_id)
+
+
+def _reminder_snippet(msg, limit=_REMINDER_SNIPPET_LIMIT):
+    """提醒第二行的原文摘要:纯文本,超长截断;无文字的媒体用占位。"""
+    text = (message_text(msg) or "").strip()
+    if not text:
+        return "［媒体消息］"
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _group_jump_url(group_id, msg_id):
+    """群消息跳转链接 https://t.me/c/<id>/<msg_id>。
+    只有 -100 开头的超级群/频道才有这种链接,普通群返回 None。"""
+    try:
+        gid = int(group_id)
+        mid = int(msg_id)
+    except Exception:
+        return None
+    cid = abs(gid) - 1000000000000
+    if abs(gid) <= 1000000000000 or cid <= 0:
+        return None
+    return f"https://t.me/c/{cid}/{mid}"
+
+
+def _mentions_me(msg):
+    """消息是否 @ 了 用户 本人(实体判定,可离线测试):
+    MessageEntityMentionName 的 user_id 在 ME_IDS,
+    或 MessageEntityMention 的 @用户名等于任一自有账号用户名,
+    或服务器算好的 mentioned 标记。"""
+    try:
+        entities = getattr(msg, "entities", None) or []
+        text = getattr(msg, "text", None) or ""
+        my_names = getattr(C, "mention_usernames", None) or set()
+        for e in entities:
+            t = type(e).__name__
+            if t == "MessageEntityMentionName":
+                if getattr(e, "user_id", None) in C.ME_IDS:
+                    return True
+            elif t == "MessageEntityMention":
+                try:
+                    name = text[e.offset:e.offset + e.length].lstrip("@").lower()
+                except Exception:
+                    continue
+                if name and name in my_names:
+                    return True
+    except Exception:
+        pass
+    return bool(getattr(msg, "mentioned", False))
+
+
+async def _replies_to_me(event):
+    """消息是否回复了 用户 自己发的消息:reply_to_msg_id 指回原消息,
+    原消息发送者在 ME_IDS 里。查不到原消息按不是处理。"""
+    msg = event.message
+    if not getattr(msg, "reply_to_msg_id", None):
+        return False
+    try:
+        orig = await event.get_reply_message()
+    except Exception:
+        return False
+    if orig is None:
+        return False
+    return getattr(orig, "sender_id", None) in C.ME_IDS
+
+
+async def _send_group_reminder(sender, msg, group_id, kind, group_title=None):
+    """机器人发群提醒进「🔔 群提醒」话题。kind: 'reply' 或 'mention'。
+    失败只记日志,不影响中继。"""
+    try:
+        topic_id = await ensure_reminder_topic()
+        title = group_title or str(group_id)
+        verb = "回复了你" if kind == "reply" else "@了你"
+        text = (
+            f"🔔 {display_name(sender)}在 {title} {verb}\n"
+            f"「{_reminder_snippet(msg)}」"
+        )
+        buttons = None
+        url = _group_jump_url(group_id, msg.id)
+        if url:
+            buttons = [[Button.url("查看原消息", url)]]
+        sent = await C.bot_client.send_message(
+            _main_group_id(), text, reply_to=int(topic_id), buttons=buttons)
+        C.log(f"群提醒已发 user={sender.id} group={group_id} kind={kind} msg={msg.id}")
+        return getattr(sent, "id", None)
+    except Exception as e:
+        C.log(f"群提醒发送失败 user={getattr(sender, 'id', '?')}: {e!r}")
+        return None
+
+
+async def on_group_reminder(event, acct=None):
+    """群提醒 handler(主账号 only):见本节头注释。"""
+    if event.is_private:
+        return
+    if not event.is_group:
+        return
+    gid = int(getattr(event, "chat_id", 0) or 0)
+    if not gid:
+        return
+    if gid in _known_group_ids():
+        return  # The Lobby/小号群,防回环
+    if C.HANDOFF_ID and gid == int(C.HANDOFF_ID):
+        return  # 媒体中转群
+    msg = event.message
+    if getattr(msg, "action", None) is not None:
+        return  # 服务消息跳过
+    try:
+        sender = await event.get_sender()
+    except Exception:
+        return
+    if sender is None or getattr(sender, "bot", False):
+        return
+    if sender.id in C.ME_IDS:
+        return
+    if int(sender.id) not in _muted_ids():
+        return  # 没被静音的人,Telegram 本来就会推,避免重复
+    kind = None
+    if await _replies_to_me(event):
+        kind = "reply"
+    elif _mentions_me(msg):
+        kind = "mention"
+    if kind is None:
+        return
+    key = (gid, int(msg.id))
+    sent = getattr(C, "_reminder_sent", None)
+    if sent is None:
+        sent = C._reminder_sent = set()
+    if key in sent:
+        return
+    sent.add(key)
+    if len(sent) > 5000:
+        sent.clear()
+    title = None
+    try:
+        chat = await event.get_chat()
+        title = getattr(chat, "title", None)
+    except Exception:
+        title = None
+    await _send_group_reminder(sender, msg, gid, kind, title)
+
+
+async def _group_reminder_init():
+    """群提醒一次性初始化(启动/热重载后,后台任务):取自有账号用户名
+    (供 @ 判定)、扫已归档聊天重建静音名单、建好「🔔 群提醒」话题。
+    成功才置 _reminder_init_done,失败下次重载再试;失败不影响中继。"""
+    try:
+        names = set()
+        for a in (getattr(C, "accounts", {}) or {}).values():
+            try:
+                me = await a.client.get_me()
+                un = getattr(me, "username", None)
+                if un:
+                    names.add(str(un).lower())
+            except Exception:
+                pass
+        if names:
+            C.mention_usernames = names
+        await _rebuild_muted_ids()
+        await ensure_reminder_topic()
+        C._reminder_init_done = True
+        C.log("群提醒初始化完成")
+    except Exception as e:
+        C.log(f"群提醒初始化失败(下次重载再试): {e!r}")
+    finally:
+        try:
+            C._reminder_init_running = False
+        except Exception:
+            pass
 
 
 async def _topic_alive(topic_id, group_id=None):
@@ -1375,8 +1654,8 @@ async def quarantine_message(sender, message, score, reasons, acct=None):
     垃圾话题(说明里标注账号),两边按钮都能处理。说明消息的 ID 按群记在
     quarantined 条目的 headers/notices 里,广告副本 ID 记 copies、原私聊
     ID 记 dm_ids,处理后清理/放行补转用(2026-12-06/08)。
-    同一个人只发一次说明+按钮(2026-12-07):已在隔离里的人再发消息,只把
-    副本追加进同一条目,不再重复发说明——选择是按人不是按条消息。
+    同一个人只发一次说明+按钮(2026-12-07 用户 定):已在隔离里的人再发消息,
+    只把副本追加进同一条目,不再重复发说明——选择是按人不是按条消息。
     失败(比如话题创建失败)时返回 False,调用方应把消息按正常流程转发。"""
     acct = _acct_or_main(acct)
     key = str(sender.id)
@@ -1601,7 +1880,7 @@ async def _quarantine_command_one(topic_id, target_id, cmd, acct, note):
             C.save_json(C.STATE_PATH, C.state)
             return
         # 放行:隔离消息补转进正常话题,垃圾话题里的副本与说明立即清理;
-        # 确认提示 30 秒后自动删(2026-12-08)
+        # 确认提示 30 秒后自动删(2026-12-08 用户 定)
         done, failed = await _release_backfill(entity, info, tid, acct)
         await _delete_entry_copies(info)
         await _delete_entry_notices(info)
